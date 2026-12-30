@@ -1,0 +1,8 @@
+// A test token for the end-to-end tests: an unshielded token anyone can mint, to pair with NIGHT.
+pragma language_version 0.30;
+import CompactStandardLibrary;
+
+// Mints `amount` of this contract's token to the user at `to`.
+export circuit mint(amount: Uint<64>, to: UserAddress): [] {
+  mintUnshieldedToken(pad(32, "shielded-dex:e2e-token"), disclose(amount), right<ContractAddress, UserAddress>(disclose(to)));
+}

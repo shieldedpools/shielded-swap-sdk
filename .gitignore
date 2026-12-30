@@ -1,0 +1,10 @@
+node_modules/
+dist/
+release/
+# Copied from the contract's build by `npm run contract`.
+/contract/
+# Built by the live test.
+testkit/managed/
+# Registry settings stay local.
+.npmrc
+.env

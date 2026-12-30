@@ -1,0 +1,57 @@
+# The local ledger 9 network the live test runs on, and the proof server. The `dev` preset gifts NIGHT
+# and shielded tokens to the genesis seeds and produces blocks on its own.
+
+name: shielded-swap-sdk
+
+services:
+  node:
+    image: midnightntwrk/midnight-node:2.1.300@sha256:7d9c59e647034e7ccca254327d06275a0ec587ab6e74d27f9e4a0e8d56803aad
+    ports:
+      - "127.0.0.1:9944:9944"
+    environment:
+      CFG_PRESET: "dev"
+      SIDECHAIN_BLOCK_BENEFICIARY: "04bcf7ad3be7a5c790460be82a713af570f22e0f801f6659ab8e84a52be6969e"
+    command:
+      - --validator
+      - --alice
+      - --force-authoring
+      - --unsafe-force-node-key-generation
+      - --rpc-external
+      - --rpc-cors=all
+      - --rpc-methods=unsafe
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:9944/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  indexer:
+    image: midnightntwrk/indexer-standalone:4.4.200@sha256:430aaa0b5533b85862ebe89f68afdeec561a7d10b05320bab714905cf2e316df
+    ports:
+      - "127.0.0.1:8088:8088"
+    environment:
+      APP__INFRA__NODE__URL: "ws://node:9944"
+      APP__INFRA__SPO_NODE__URL: "ws://node:9944"
+      APP__INFRA__SPO_NODE__BLOCKFROST_ID: "dummy-not-using-spo"
+      # Only satisfies the config schema; this indexer is local and disposable.
+      APP__INFRA__SECRET: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+      APP__APPLICATION__NETWORK_ID: "undeployed"
+    # It aborts if the node has no block yet, so let it retry until one exists.
+    restart: on-failure
+    depends_on:
+      node:
+        condition: service_healthy
+
+  proof-server:
+    image: midnightntwrk/proof-server:9.0.2@sha256:787ef99db4b4706eb14d94ad389ca45f1c09bcdf740afecb01899bfbda63dc64
+    ports:
+      - "127.0.0.1:6300:6300"
+    environment:
+      MIDNIGHT_PROOF_SERVER_NUM_WORKERS: "4"
+      MIDNIGHT_PP: /proof-params
+    volumes:
+      - proof-params:/proof-params
+
+volumes:
+  # Downloaded on first use, so keep them across network restarts.
+  proof-params:

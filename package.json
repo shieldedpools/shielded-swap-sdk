@@ -1,0 +1,73 @@
+{
+  "name": "@shieldedpools/swap-sdk",
+  "version": "0.1.0",
+  "description": "A browser SDK for the shielded exchange: quotes, orders, liquidity and payouts through a connected Midnight wallet.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shieldedpools/shielded-swap-sdk.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./settle": {
+      "types": "./dist/settle.d.ts",
+      "default": "./dist/settle.js"
+    },
+    "./history": {
+      "types": "./dist/history/index.d.ts",
+      "default": "./dist/history/index.js"
+    },
+    "./artifacts/*": "./contract/managed/shielded-dex/*",
+    "./test/*": "./test/support/*.ts",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "contract/managed/shielded-dex"
+  ],
+  "scripts": {
+    "contract": "node scripts/contract.ts",
+    "build": "npm run contract && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "node --disable-warning=ExperimentalWarning --test test/unit/*.test.ts",
+    "test:live": "compact compile +0.38.0 testkit/token.compact testkit/managed/token && node --disable-warning=ExperimentalWarning --test --test-concurrency=1 --test-timeout=3600000 test/live/*.test.ts",
+    "network:up": "docker compose up -d --wait",
+    "network:down": "docker compose down",
+    "prepublishOnly": "npm run build && npm test"
+  },
+  "overrides": {
+    "effect": "3.22.4"
+  },
+  "dependencies": {
+    "@midnightntwrk/compact-runtime-v1": "0.23.0",
+    "@midnightntwrk/dapp-connector-api": "4.1.0",
+    "@midnightntwrk/ledger-v9": "1.0.2",
+    "@scure/base": "2.4.0",
+    "@shieldedpools/contracts": "0.3.0"
+  },
+  "devDependencies": {
+    "@midnightntwrk/wallet-sdk-abstractions": "3.0.0",
+    "@midnightntwrk/wallet-sdk-address-format": "4.0.1",
+    "@midnightntwrk/wallet-sdk-dust-wallet": "5.1.0",
+    "@midnightntwrk/wallet-sdk-facade": "5.0.1",
+    "@midnightntwrk/wallet-sdk-hd": "4.0.0",
+    "@midnightntwrk/wallet-sdk-shielded": "4.0.1",
+    "@midnightntwrk/wallet-sdk-unshielded-wallet": "4.0.1",
+    "@shieldedpools/swap": "0.1.0",
+    "@types/node": "24.19.2",
+    "@types/ws": "8.18.2",
+    "rxjs": "7.8.2",
+    "typescript": "5.9.3",
+    "ws": "8.22.0"
+  }
+}
