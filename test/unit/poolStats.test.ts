@@ -1108,3 +1108,180 @@ describe("a history longer than a week", () => {
     assert.equal(weekLife.sinceCreation, false);
   });
 });
+
+describe("what settlements paid out", () => {
+  const THIRD = "03".repeat(32);
+  const [night, usd] = [toHex(NIGHT), toHex(USD)];
+
+  it("lists each fill's payout in the token it bought, and no refund", () => {
+    const { chain, stats } = started();
+    chain.order(MAIN, true, NIGHT_1K);
+    // Wants more than the pool can pay, and doesn't wait: refunded.
+    chain.order(MAIN, true, NIGHT_1K, { leastOut: 10n ** 12n });
+    chain.order(MAIN, false, USD_40);
+    stats.add(chain.block(T0 + 6_000));
+    const quiet = chain.height;
+    const paid = chain.settle(MAIN);
+    assert.equal(paid[1], 0n);
+    stats.add(chain.block(T0 + 12_000));
+    const settled = chain.height;
+    assert.deepEqual(stats.settlements([settled, quiet, settled + 1, 0]), [
+      {
+        height: settled,
+        known: true,
+        bought: [
+          { token: usd, amount: paid[0] },
+          { token: night, amount: paid[2] },
+        ],
+      },
+      // A block without a settlement, and one after the last read or before the first.
+      { height: quiet, known: true, bought: [] },
+      { height: settled + 1, known: false, bought: [] },
+      { height: 0, known: false, bought: [] },
+    ]);
+  });
+
+  it("lists what each part of an order filled in part paid", () => {
+    const { chain, stats } = started();
+    const p = chain.pools.get(MAIN)!;
+    const half = settleOrder(p.terms, p.held, sale(p.terms, false, 200_000_000n)).amountOut;
+    const ticket = chain.order(MAIN, false, 400_000_000n, { leastOut: 2n * half, waits: true });
+    stats.add(chain.block(T0 + 6_000));
+    chain.settle(MAIN);
+    const [part] = chain.turns;
+    assert.ok(part!.part > 0n && part!.rests !== undefined);
+    stats.add(chain.block(T0 + 12_000));
+    const first = chain.height;
+    // sNIGHT gets cheaper, and the rest fills when it's queued again.
+    chain.order(MAIN, true, 20n * NIGHT_1K);
+    stats.add(chain.block(T0 + 18_000));
+    const [sold] = chain.settle(MAIN);
+    chain.requeue(MAIN, ticket);
+    stats.add(chain.block(T0 + 24_000));
+    const between = chain.height;
+    chain.settle(MAIN);
+    const [rest] = chain.turns;
+    stats.add(chain.block(T0 + 30_000));
+    assert.equal(stats.replays.failed, 0);
+    assert.deepEqual(
+      stats.settlements([first, between, chain.height]).map((s) => s.bought),
+      [
+        [{ token: night, amount: part!.amountOut }],
+        [{ token: usd, amount: sold }],
+        [{ token: night, amount: rest!.amountOut }],
+      ],
+    );
+  });
+
+  it("lists the same payout twice, over two pools, in the order the block lists them", () => {
+    const { chain, stats } = started();
+    chain.create(THIRD, termsOf(30n), 125_000_000_000n, 5_000_000_000n);
+    stats.add(chain.block(T0 + 6_000));
+    chain.order(MAIN, true, NIGHT_1K);
+    chain.order(THIRD, true, NIGHT_1K);
+    chain.order(THIRD, false, USD_40);
+    stats.add(chain.block(T0 + 12_000));
+    const [main] = chain.settle(MAIN);
+    const [third, back] = chain.settle(THIRD);
+    stats.add(chain.block(T0 + 18_000));
+    assert.equal(main, third);
+    assert.deepEqual(stats.settlements([chain.height])[0]!.bought, [
+      { token: usd, amount: main },
+      { token: usd, amount: third },
+      { token: night, amount: back },
+    ]);
+  });
+
+  it("doesn't know a block with a failed replay, and keeps it all past the week", () => {
+    const { chain, stats } = started();
+    chain.create(THIRD, termsOf(30n), 125_000_000_000n, 5_000_000_000n);
+    chain.order(MAIN, true, NIGHT_1K);
+    chain.order(THIRD, false, USD_40);
+    stats.add(chain.block(T0 + 6_000));
+    const [paid] = chain.settle(MAIN);
+    stats.add(chain.block(T0 + 12_000));
+    const good = chain.height;
+    // The third pool's settlement doesn't replay, though the main pool's in the block would.
+    chain.order(MAIN, true, NIGHT_1K);
+    stats.add(chain.block(T0 + 18_000));
+    chain.settle(MAIN);
+    chain.settle(THIRD);
+    const block = chain.block(T0 + 24_000);
+    const p = block.pools.get(THIRD)!;
+    const pools = new Map(block.pools);
+    pools.set(THIRD, { ...p, held: { ...p.held, a: p.held.a + 1n } });
+    stats.add({ ...block, pools });
+    const bad = chain.height;
+    assert.equal(stats.replays.failed, 1);
+    // Two weeks on, the trades have gone, and what was paid stays.
+    stats.add(chain.block(T0 + 2 * WEEK));
+    assert.deepEqual(stats.tradeHistory(MAIN)!.trades, []);
+    assert.deepEqual(stats.settlements([good, bad]), [
+      { height: good, known: true, bought: [{ token: usd, amount: paid }] },
+      { height: bad, known: false, bought: [] },
+    ]);
+  });
+
+  it("doesn't know a block from before the state the stats began at", () => {
+    const chain = new Chain();
+    chain.create(MAIN, termsOf(30n), 125_000_000_000n, 5_000_000_000n);
+    chain.order(MAIN, true, NIGHT_1K);
+    const placed = chain.block(T0);
+    chain.settle(MAIN);
+    const settled = chain.block(T0 + 6_000);
+    const stats = new PoolStats(VALUATION);
+    stats.remember(chain.entries.values());
+    stats.begin(settled);
+    chain.order(MAIN, true, NIGHT_1K);
+    stats.add(chain.block(T0 + 12_000));
+    assert.deepEqual(
+      stats.settlements([placed.height, settled.height, chain.height]).map((s) => s.known),
+      [false, false, true],
+    );
+  });
+
+  it("comes back the same from a snapshot", () => {
+    const { chain, stats } = started();
+    chain.order(MAIN, true, NIGHT_1K);
+    chain.order(MAIN, false, USD_40);
+    stats.add(chain.block(T0 + 6_000));
+    chain.settle(MAIN);
+    stats.add(chain.block(T0 + 12_000));
+    chain.order(MAIN, true, NIGHT_1K);
+    stats.add({ ...chain.block(T0 + 18_000), joined: [] });
+    chain.settle(MAIN);
+    const last = chain.block(T0 + 24_000);
+    stats.add(last);
+    const heights = Array.from({ length: chain.height + 2 }, (_, i) => i);
+    const restored = PoolStats.restore(VALUATION, structuredClone(stats.snapshot()), last);
+    assert.deepEqual(restored.settlements(heights), stats.settlements(heights));
+    assert.deepEqual(
+      restored.settlements(heights).map((s) => [s.known, s.bought.length]),
+      [
+        [false, 0],
+        [true, 0],
+        [true, 0],
+        [true, 2],
+        [true, 0],
+        [false, 0],
+        [false, 0],
+      ],
+    );
+  });
+
+  // They're never pruned, so a snapshot can hold more than a call can take as arguments.
+  it("comes back from a snapshot of very many", () => {
+    const { chain, stats } = started();
+    const last = chain.block(T0 + 6_000);
+    stats.add(last);
+    const many = Array.from({ length: 300_000 }, (_, i) => i - 300_000);
+    const snapshot = {
+      ...stats.snapshot(),
+      paid: many.map((height) => ({ height, bought: [{ token: "ab".repeat(32), amount: 1n }] })),
+      failedAt: many,
+    };
+    const again = PoolStats.restore(VALUATION, snapshot, last).snapshot();
+    assert.equal(again.paid.length, many.length);
+    assert.equal(again.failedAt.length, many.length);
+  });
+});

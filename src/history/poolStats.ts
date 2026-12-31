@@ -23,6 +23,9 @@
 // Lifetime figures, and each pool's value locked over time, run over everything read, which is
 // the exchange's whole history unless the feed is told to read less. The windows above stay as
 // they are however much is read.
+//
+// What each block's settlements paid out is kept too, for good, and small: a page that sees a
+// wrapper's payout can ask which of it an order bought and which was refunded, however long ago.
 import type { Order } from "../contract.ts";
 import { checkedRest, type Published, type PublishedRest } from "../published.ts";
 import { fromHex, toHex } from "../hex.ts";
@@ -233,6 +236,22 @@ export interface Trade {
   after: Price;
 }
 
+/** What the settlements in one block paid out for the orders they filled. */
+export interface Settlement {
+  height: number;
+  /**
+   * False if the block's settlements aren't known: it's before the first block read or after the
+   * last, or a pool's replay in it failed. Then `bought` is empty.
+   */
+  known: boolean;
+  /**
+   * The token, by raw type in lower-case hex, and the amount each fill paid out, whole or in part,
+   * in the order they settled, pools in the order the block lists them. The same twice is listed
+   * twice. A refund, or an order that rested unfilled, isn't here.
+   */
+  bought: { token: string; amount: bigint }[];
+}
+
 /** A pool's trades over the week read, oldest first, and what may be missing from them. */
 export interface TradeHistory {
   trades: readonly Trade[];
@@ -347,6 +366,14 @@ export class PoolStats {
   private sweepAt = 256;
   private started = false;
   private tradesSeen = 0;
+  // What each fill paid out, by block, oldest first, for every block read that paid any: never
+  // pruned, as a page may ask about a payout from long ago.
+  private readonly paid: { height: number; bought: { token: string; amount: bigint }[] }[] = [];
+  // The blocks with a pool whose replay failed, oldest first, never pruned: what they paid isn't
+  // known.
+  private readonly failedAt: number[] = [];
+  // The first block whose settlements were replayed, once one has been fed.
+  private knownFrom: number | undefined;
   /** The last block fed. */
   height = -1;
   time = 0;
@@ -367,6 +394,8 @@ export class PoolStats {
   begin(block: ChainBlock) {
     if (this.started) throw new Error("PoolStats has already started");
     this.started = true;
+    // Its own settlements are before the state it gives, so aren't replayed.
+    this.knownFrom = block.height + 1;
     this.take(block.joined);
     this.resting = block.resting;
     for (const [id, state] of block.pools) this.pools.set(id, this.track(state, block.time));
@@ -412,6 +441,7 @@ export class PoolStats {
   add(block: ChainBlock): boolean {
     if (block.height <= this.height) return false;
     this.started = true;
+    this.knownFrom ??= block.height;
     this.take(block.joined);
     this.resting = block.resting;
     for (const [id, after] of block.pools) {
@@ -422,6 +452,7 @@ export class PoolStats {
         if (after.next > 0n) {
           created.failed.push(block.time);
           created.life.failed++;
+          this.failedIn(block.height);
         }
         this.pools.set(id, created);
       } else {
@@ -599,6 +630,24 @@ export class PoolStats {
   }
 
   /**
+   * What the settlements in each block of `heights` paid out, in the order asked. A block above
+   * the last one fed isn't known yet: that's the last that called the exchange, and one after it
+   * may yet.
+   */
+  settlements(heights: readonly number[]): Settlement[] {
+    return heights.map((height) => {
+      const known =
+        this.knownFrom !== undefined &&
+        height >= this.knownFrom &&
+        height <= this.height &&
+        find(this.failedAt, height, (h) => h) < 0;
+      const at = known ? find(this.paid, height, (p) => p.height) : -1;
+      const bought = at < 0 ? [] : this.paid[at]!.bought.map((b) => ({ ...b }));
+      return { height, known, bought };
+    });
+  }
+
+  /**
    * Everything worked out so far, as plain data, but for what the ledger state of the last block
    * gives: each pool's state, and the orders resting. It shares what it holds with these stats,
    * so it's to be written out before another block is fed.
@@ -613,6 +662,9 @@ export class PoolStats {
       height: this.height,
       time: this.time,
       replays: { ...this.replays },
+      paid: this.paid,
+      failedAt: this.failedAt,
+      knownFrom: this.knownFrom,
     };
   }
 
@@ -644,6 +696,10 @@ export class PoolStats {
     stats.height = s.height;
     stats.time = s.time;
     Object.assign(stats.replays, s.replays);
+    // One at a time: these are never pruned, and a call can't take an argument for each of many.
+    for (const p of s.paid) stats.paid.push(p);
+    for (const h of s.failedAt) stats.failedAt.push(h);
+    stats.knownFrom = s.knownFrom;
     return stats;
   }
 
@@ -677,11 +733,11 @@ export class PoolStats {
     }
     if (after.next === before.next) {
       // Only a settlement moves the reserves, and every settlement takes a turn.
-      if (!same(before.held, after.held)) this.fail(tracked, before, after, block.time);
+      if (!same(before.held, after.held)) this.fail(tracked, before, after, block);
       return;
     }
     const steps = this.replay(id, before, after, block.joined);
-    if (steps === undefined) return this.fail(tracked, before, after, block.time);
+    if (steps === undefined) return this.fail(tracked, before, after, block);
     this.replays.matched++;
     let earned = 0;
     for (const s of steps) {
@@ -705,6 +761,9 @@ export class PoolStats {
         this.live(tracked, fill);
         earned += Math.log1p(feeGrowth(after.terms, s.before, s.after));
         this.trade(tracked, block, s);
+        // What it was paid, in the token it buys: an order that's paid nothing bought nothing.
+        const output = toHex(forward ? after.terms.tokenB : after.terms.tokenA);
+        if (s.out > 0n) this.pay(block.height, output, s.out);
       }
     }
     this.earn(tracked, earned, block.time);
@@ -760,13 +819,27 @@ export class PoolStats {
 
   // A block that couldn't be replayed. If its shares didn't change, only trades moved it, and its
   // fees are the whole block's growth; otherwise a deposit or withdrawal hides them.
-  private fail(tracked: Tracked, before: PoolState, after: PoolState, time: number) {
+  private fail(tracked: Tracked, before: PoolState, after: PoolState, block: ChainBlock) {
+    const { time } = block;
     this.replays.failed++;
+    this.failedIn(block.height);
     tracked.failed.push(time);
     tracked.life.failed++;
     if (before.held.shares === after.held.shares)
       this.earn(tracked, Math.log1p(feeGrowth(after.terms, before.held, after.held)), time);
     else tracked.gaps.push(time);
+  }
+
+  // Keeps what a fill paid out, under its block's height, which is never below the last kept.
+  private pay(height: number, token: string, amount: bigint) {
+    const last = this.paid.at(-1);
+    if (last?.height === height) last.bought.push({ token, amount });
+    else this.paid.push({ height, bought: [{ token, amount }] });
+  }
+
+  // Keeps a block's height as one with a replay that failed, once however many pools failed in it.
+  private failedIn(height: number) {
+    if (this.failedAt.at(-1) !== height) this.failedAt.push(height);
   }
 
   // Keeps a fill for the trade history, dropping the oldest past the cap.
@@ -932,7 +1005,7 @@ export class PoolStats {
  * worked out otherwise from the same blocks, so that a file saved before is read again from the
  * chain rather than taken for what these stats would have. The shapes are pinned by a test.
  */
-export const SNAPSHOT_VERSION = 2;
+export const SNAPSHOT_VERSION = 3;
 
 /** PoolStats' state as plain data: see PoolStats.snapshot. */
 export interface StatsSnapshot {
@@ -944,6 +1017,9 @@ export interface StatsSnapshot {
   height: number;
   time: number;
   replays: { matched: number; failed: number };
+  paid: { height: number; bought: { token: string; amount: bigint }[] }[];
+  failedAt: number[];
+  knownFrom: number | undefined;
 }
 
 const PRICE_SHAPE: Shape = { fields: { num: "bigint", den: "bigint" } };
@@ -1064,6 +1140,16 @@ export const STATS_SHAPE: Shape = {
     height: "integer",
     time: "number",
     replays: { fields: { matched: "integer", failed: "integer" } },
+    paid: {
+      list: {
+        fields: {
+          height: "integer",
+          bought: { list: { fields: { token: "string", amount: "bigint" } } },
+        },
+      },
+    },
+    failedAt: { list: "integer" },
+    knownFrom: { optional: "integer" },
   },
 };
 
@@ -1107,6 +1193,19 @@ function yieldOf(tracked: Tracked, now: number): PoolYield {
     window,
     complete: !tracked.gaps.some((g) => g > start && g <= now),
   };
+}
+
+// The index of the item of `sorted`, ascending by `key`, whose key is `k`, or -1 if none is.
+function find<T>(sorted: readonly T[], k: number, key: (item: T) => number): number {
+  let [low, high] = [0, sorted.length - 1];
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    const at = key(sorted[mid]!);
+    if (at === k) return mid;
+    if (at < k) low = mid + 1;
+    else high = mid - 1;
+  }
+  return -1;
 }
 
 function dropWhile<T>(items: T[], drop: (item: T, index: number) => boolean) {

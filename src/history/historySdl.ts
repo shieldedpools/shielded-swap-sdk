@@ -46,6 +46,11 @@ export const SDL = /* GraphQL */ `
     A set of pools' lifetime figures, the last day's fees and value locked over time.
     """
     pair(pools: [String!]!): PairHistory
+    """
+    What the settlements in each block of \`heights\` paid out for the orders they filled, in the
+    order asked, at most 50 heights. Null before the service is ready.
+    """
+    settlements(heights: [Int!]!): [Settlement!]
   }
 
   type Status {
@@ -223,6 +228,28 @@ export const SDL = /* GraphQL */ `
     from: Float!
     sinceCreation: Boolean!
     complete: Boolean!
+  }
+
+  type Settlement {
+    height: Int!
+    """
+    False if the block's settlements aren't known: it's before the first block read or after the
+    last, or a pool's replay in it failed. Then \`bought\` is empty.
+    """
+    known: Boolean!
+    """
+    What each fill paid out, whole or in part, in the order they settled: the same token and
+    amount twice is listed twice. A refund isn't here.
+    """
+    bought: [Bought!]!
+  }
+
+  type Bought {
+    """
+    The token's raw type, in lower-case hex.
+    """
+    token: String!
+    amount: Amount!
   }
 
   type Tvl {

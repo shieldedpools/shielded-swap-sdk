@@ -7,21 +7,26 @@ import {
   joinTvl,
   readLifetime,
   readReal,
+  readSettlement,
   readStats,
   readTrade,
   real,
   sliceCandles,
   sliceTvl,
   wireLifetime,
+  wireSettlement,
   wireStats,
   wireTrade,
 } from "../../src/history/historyWire.ts";
 import {
+  askSettlements,
   DAY_FEES_CHUNK,
   dayFeesQuery,
   DayFeesWatch,
   HistoryClient,
   sameDayFees,
+  SETTLEMENT_HEIGHTS,
+  SETTLEMENTS_QUERY,
 } from "../../src/history/historyClient.ts";
 import { type Candle, dayChange } from "../../src/history/market.ts";
 import {
@@ -29,6 +34,7 @@ import {
   HOUR,
   type PoolStatsResult,
   type PricePoint,
+  type Settlement,
   type Trade,
 } from "../../src/history/poolStats.ts";
 
@@ -288,6 +294,74 @@ describe("each pool's day's fees, asked of the service", () => {
   it("asks nothing for no pools", async () => {
     const service = serve(fees);
     assert.equal((await using(service, () => new DayFeesWatch(client, []).read())).size, 0);
+    assert.equal(service.asked.length, 0);
+  });
+});
+
+describe("what settlements paid out, asked of the service", () => {
+  const token = "ab".repeat(32);
+  // Each height's settlement as the service would send it: a payout of the height, twice.
+  const settlement = (height: number): Settlement => ({
+    height,
+    known: height % 2 === 0,
+    bought:
+      height % 2 === 0
+        ? [
+            { token, amount: BIG + BigInt(height) },
+            { token, amount: BIG + BigInt(height) },
+          ]
+        : [],
+  });
+  const serve = (ready = true) => {
+    const asked: { query: string; variables: { heights: number[] } }[] = [];
+    const fetch = async (_url: unknown, init: { body: string }) => {
+      const body = JSON.parse(init.body) as (typeof asked)[number];
+      asked.push(body);
+      // Each request answers sooner than the one before, so the answers come back out of order.
+      await new Promise((resolve) => setTimeout(resolve, 5 * (3 - asked.length)));
+      const settlements = ready
+        ? body.variables.heights.map((h) => wireSettlement(settlement(h)))
+        : null;
+      return new Response(JSON.stringify({ data: { status: { ready }, settlements } }));
+    };
+    return { asked, fetch };
+  };
+  const using = async <T>(service: ReturnType<typeof serve>, work: () => Promise<T>) => {
+    const real = globalThis.fetch;
+    globalThis.fetch = service.fetch as unknown as typeof fetch;
+    try {
+      return await work();
+    } finally {
+      globalThis.fetch = real;
+    }
+  };
+  const client = new HistoryClient("http://service.test/graphql");
+
+  it("bring amounts back exactly", () => {
+    const s = settlement(4);
+    assert.deepEqual(readSettlement(travel(wireSettlement(s))), s);
+    assert.deepEqual(readSettlement(travel(wireSettlement(settlement(3)))), settlement(3));
+  });
+
+  it("asks at most so many heights to a request, all at once, and answers in the order asked", async () => {
+    const service = serve();
+    const heights = Array.from({ length: 2 * SETTLEMENT_HEIGHTS + 7 }, (_, i) => 1_000 - i);
+    const got = await using(service, () => askSettlements(client, heights));
+    assert.deepEqual(
+      service.asked.map((a) => a.variables.heights.length),
+      [SETTLEMENT_HEIGHTS, SETTLEMENT_HEIGHTS, 7],
+    );
+    for (const a of service.asked) assert.equal(a.query, SETTLEMENTS_QUERY);
+    assert.deepEqual(got, heights.map(settlement));
+  });
+
+  it("fails while the service isn't ready, and asks nothing for no heights", async () => {
+    await assert.rejects(
+      using(serve(false), () => askSettlements(client, [1, 2])),
+      /isn't ready/,
+    );
+    const service = serve();
+    assert.deepEqual(await using(service, () => askSettlements(client, [])), []);
     assert.equal(service.asked.length, 0);
   });
 });

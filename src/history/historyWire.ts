@@ -13,6 +13,7 @@ import {
   type Lifetime,
   type PoolStatsResult,
   type PricePoint,
+  type Settlement,
   type Trade,
   type TvlPoint,
 } from "./poolStats.ts";
@@ -185,6 +186,24 @@ export const readLifetime = (w: WireLifetime): Lifetime => ({
   ...w,
   fees: BigInt(w.fees),
   volume: BigInt(w.volume),
+});
+
+export interface WireSettlement {
+  height: number;
+  known: boolean;
+  bought: { token: string; amount: Amount }[];
+}
+
+export const wireSettlement = (s: Settlement): WireSettlement => ({
+  height: s.height,
+  known: s.known,
+  bought: s.bought.map((b) => ({ token: b.token, amount: b.amount.toString() })),
+});
+
+export const readSettlement = (w: WireSettlement): Settlement => ({
+  height: w.height,
+  known: w.known,
+  bought: w.bought.map((b) => ({ token: b.token, amount: BigInt(b.amount) })),
 });
 
 /** A candle as sent: it opens where the one before closed, so that isn't sent. */

@@ -283,7 +283,13 @@ each `read`. A first read replays the whole history, so it grows with the chain.
 reads it once and serves the answers over GraphQL: `SDL` is its schema, the wire format is
 `historyWire.ts`, and `HistoryClient`, with `MarketWatch` and `PairWatch`, asks one for what a page
 shows. `FeedSource` chooses between the two at each read: a service while its answers can be used,
-and otherwise the chain, read on from where it left off.
+and otherwise the chain, read on from where it left off. As reading the chain from the start is
+slow and costly, a service that can't be used is waited for first, for `graceMs` (`GRACE_MS`, two
+minutes, unless given) from the first read it couldn't be, its last figures given meanwhile as
+`failing`. It isn't waited for if waiting won't help, as for a service of another exchange or one
+that values amounts otherwise, nor once the page has read the chain itself. `askSettlements` asks a
+service what each block's settlements paid out for the orders they filled, from `settlements` in
+`PoolStats`, kept for the whole history read, so that a payout can be told from a refund.
 
 ## Reading the indexer
 

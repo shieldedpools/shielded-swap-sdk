@@ -14,11 +14,13 @@ import {
   joinTvl,
   readLifetime,
   readReal,
+  readSettlement,
   readStats,
   readTrade,
   type TvlSlice,
   type WireLifetime,
   type WireDayRange,
+  type WireSettlement,
   type WireStats,
   type WireTrade,
 } from "./historyWire.ts";
@@ -27,6 +29,7 @@ import type {
   Lifetime,
   PoolStatsResult,
   PricePoint,
+  Settlement,
   Trade,
   TvlPoint,
   Valuation,
@@ -115,27 +118,46 @@ export class HistoryClient {
 }
 
 /**
+ * Why the service's answers can't be shown, if they can't. `lasting` if waiting won't change it,
+ * as for a service of another exchange, rather than one that's still reading or behind.
+ */
+export interface Unusable {
+  why: string;
+  lasting: boolean;
+}
+
+/**
  * Why the service's answers can't be shown, or undefined if they can. `seen` is the height of the
  * exchange's latest call on the page's own indexer a read ago: a service that hasn't read it
  * since is behind.
  */
-export function unusable(
+export function whyUnusable(
   status: ServiceStatus,
   page: { exchange: string; valuation: Valuation },
   seen: number | undefined,
-): string | undefined {
-  if (!status.ready) return "it's still reading the history";
-  if (status.exchange !== page.exchange) return "it follows another exchange";
+): Unusable | undefined {
+  const passing = (why: string) => ({ why, lasting: false });
+  if (!status.ready) return passing("it's still reading the history");
+  if (status.exchange !== page.exchange)
+    return { why: "it follows another exchange", lasting: true };
   const references = new Map(status.valuation.references.map((r) => [r.token, r.pool]));
   const same =
     status.valuation.quote === page.valuation.quote &&
     references.size === page.valuation.references.size &&
     [...page.valuation.references].every(([token, pool]) => references.get(token) === pool);
-  if (!same) return "it values amounts otherwise";
-  if (status.age === null || status.age > STALE_MS) return "it hasn't read the chain lately";
-  if (seen !== undefined && status.height < seen) return "it's behind the chain";
+  if (!same) return { why: "it values amounts otherwise", lasting: true };
+  if (status.age === null || status.age > STALE_MS)
+    return passing("it hasn't read the chain lately");
+  if (seen !== undefined && status.height < seen) return passing("it's behind the chain");
   return undefined;
 }
+
+/** As whyUnusable, but only why. */
+export const unusable = (
+  status: ServiceStatus,
+  page: { exchange: string; valuation: Valuation },
+  seen: number | undefined,
+): string | undefined => whyUnusable(status, page, seen)?.why;
 
 /** The height of the exchange's latest call, as an indexer has it. */
 export async function latestCall(indexer: Indexer, exchange: string): Promise<number | undefined> {
@@ -440,4 +462,43 @@ export class DayFeesWatch {
     if (!sameDayFees(next, this.last)) this.last = next;
     return this.last!;
   }
+}
+
+/**
+ * The most heights asked in one request, as the service allows. Asking for settlements costs a
+ * request more than half of what it may, so aliases can't ask for more.
+ */
+export const SETTLEMENT_HEIGHTS = 50;
+
+export const SETTLEMENTS_QUERY =
+  "query Settlements($heights:[Int!]!){status{ready} " +
+  "settlements(heights:$heights){height known bought{token amount}}}";
+
+/**
+ * What the settlements in each block of `heights` paid out, in the order asked: at most
+ * SETTLEMENT_HEIGHTS to a request, the requests at once. Throws if the service can't be asked or
+ * isn't ready.
+ */
+export async function askSettlements(
+  client: HistoryClient,
+  heights: readonly number[],
+  signal?: AbortSignal,
+): Promise<Settlement[]> {
+  const chunks: number[][] = [];
+  for (let i = 0; i < heights.length; i += SETTLEMENT_HEIGHTS)
+    chunks.push(heights.slice(i, i + SETTLEMENT_HEIGHTS));
+  const answers = await Promise.all(
+    chunks.map(async (chunk) => {
+      const data = await client.ask<{
+        status: { ready: boolean };
+        settlements: WireSettlement[] | null;
+      }>(SETTLEMENTS_QUERY, { heights: chunk }, signal);
+      if (!data.status.ready || data.settlements === null)
+        throw new Error("The history service isn't ready");
+      if (data.settlements.length !== chunk.length)
+        throw new Error("The history service answered for other heights");
+      return data.settlements.map(readSettlement);
+    }),
+  );
+  return answers.flat();
 }

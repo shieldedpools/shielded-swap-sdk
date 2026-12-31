@@ -13,6 +13,7 @@ export {
   type PoolStatsResult,
   type PoolYield,
   type PricePoint,
+  type Settlement,
   SNAPSHOT_VERSION,
   STATS_SHAPE,
   type Trade,
@@ -48,16 +49,20 @@ export {
 export {
   candleHead,
   dayPrices,
+  readSettlement,
   sliceCandles,
   sliceTvl,
   wireDayRange,
   wireLifetime,
+  wireSettlement,
+  type WireSettlement,
   wireStats,
   wireTrade,
 } from "./historyWire.ts";
 export { SDL } from "./historySdl.ts";
 export {
   askFigures,
+  askSettlements,
   type DayFees,
   DayFeesWatch,
   type FiguresReader,
@@ -69,10 +74,14 @@ export {
   type PairView,
   PairWatch,
   sameDayFees,
+  SETTLEMENT_HEIGHTS,
+  SETTLEMENTS_QUERY,
   STALE_MS,
   unusable,
+  type Unusable,
+  whyUnusable,
 } from "./historyClient.ts";
-export { FeedSource, type FeedState, type SourceOptions } from "./feedSource.ts";
+export { FeedSource, type FeedState, GRACE_MS, type SourceOptions } from "./feedSource.ts";
 export { type PricePool, pricePoolFor, type ValuationConfig, valuationOf } from "./valuation.ts";
 // What a service of the history needs of the rest of the SDK.
 export { fromHex, toHex } from "../hex.ts";
