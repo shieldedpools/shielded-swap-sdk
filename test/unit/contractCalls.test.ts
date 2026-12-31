@@ -651,6 +651,10 @@ describe("Tracker", () => {
 });
 
 describe("A host that limits requests", () => {
+  // Waits are timed by a clock of whole milliseconds, and a timer can fire up to one early, so
+  // each is allowed to seem a few short: far less than any two waits here differ by.
+  const SHORT_MS = 5;
+
   // The latest call, as the first request of any read.
   const latest = () =>
     query(chain.at, "query($a:HexEncoded!){contractAction(address:$a){transaction{hash}}}", {
@@ -677,7 +681,10 @@ describe("A host that limits requests", () => {
       await latest();
       const waited = Date.now() - started;
       // A date to the second, given a few milliseconds ago, may round down.
-      assert.ok(waited >= (after === undefined ? 20 : 150), `waited ${waited} for ${after}`);
+      assert.ok(
+        waited >= (after === undefined ? 20 : 150) - SHORT_MS,
+        `waited ${waited} for ${after}`,
+      );
       assert.ok(waited < 1_000, `waited ${waited} for ${after}`);
     }
   });
@@ -716,7 +723,10 @@ describe("A host that limits requests", () => {
     // block at 5,003 started. A result came on each, so each waited the first wait again.
     assert.deepEqual(subscriptions(), ["subscribe 0", "subscribe 1001", "subscribe 5001"]);
     const [, second, third] = chain.openedAt.map((t) => t - chain.openedAt[0]!);
-    assert.ok(second! >= 20 && third! - second! >= 20, `opened at ${chain.openedAt}`);
+    assert.ok(
+      second! >= 20 - SHORT_MS && third! - second! >= 20 - SHORT_MS,
+      `opened at ${chain.openedAt}`,
+    );
     assert.equal(chain.open, 0);
   });
 
@@ -739,7 +749,10 @@ describe("A host that limits requests", () => {
     assert.equal(chain.sockets, 3);
     const [, second, third] = chain.openedAt.map((t) => t - chain.openedAt[0]!);
     // Refused at once, it waits 20 ms; unacknowledged for 50 ms, it waits 40 more.
-    assert.ok(second! >= 20 && third! - second! >= 90, `opened at ${chain.openedAt}`);
+    assert.ok(
+      second! >= 20 - SHORT_MS && third! - second! >= 90 - SHORT_MS,
+      `opened at ${chain.openedAt}`,
+    );
     assert.equal(chain.open, 0);
   });
 
