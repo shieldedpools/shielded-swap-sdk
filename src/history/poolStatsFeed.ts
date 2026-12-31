@@ -1,8 +1,9 @@
 // Reads the exchange's history from the indexer once, block by block, into PoolStats, which both
 // the pools' stats and their price charts read. It starts at the exchange's deployment, or if told
-// to read less, at the state just before the time asked for. The indexer can serve the state as of
-// any height, and can find a height by its time only through block timestamps, so that's searched
-// for then.
+// to read less, at the state just before the time asked for. The indexer can find a height by its
+// time only through block timestamps, so that's searched for then, and the state then is the one
+// after the exchange's last call before it. Calls are listed as indexer.ts's contractCalls lists
+// them, which works on an indexer that serves them only from the chain's start.
 //
 // The indexer gives every call in a block the state after the block's last call, so each block is
 // decoded once. Entries are read from the transactions that published them, fetched by hash in
@@ -15,7 +16,14 @@ import * as R from "@midnightntwrk/compact-runtime-v1";
 
 import { depositId, entryId, readLedger, withdrawalId } from "../contract.ts";
 import { fromHex, toHex } from "../hex.ts";
-import { type IndexedTransaction, type Indexer, query, subscribe } from "../indexer.ts";
+import {
+  contractCalls,
+  type IndexedTransaction,
+  type Indexer,
+  IndexerError,
+  type ListedCall,
+  query,
+} from "../indexer.ts";
 import {
   entriesPublished,
   FIELD,
@@ -63,11 +71,6 @@ type Action = {
   state: string;
   transaction: { hash: string; block: { height: number; timestamp: number } };
 };
-type Light = Omit<Action, "state">;
-
-const ACTION_FIELDS =
-  "state transaction{hash block{height timestamp}} ... on ContractCall{entryPoint}";
-const LIGHT_FIELDS = "transaction{hash block{height timestamp}} ... on ContractCall{entryPoint}";
 
 /**
  * Every pool in a serialized state of the exchange, decoded once, and the orders resting, which
@@ -139,6 +142,7 @@ type FeedTransaction = IndexedTransaction & { fee?: bigint };
 async function transactionsByHash(
   indexer: Indexer,
   hashes: string[],
+  signal?: AbortSignal,
 ): Promise<Map<string, FeedTransaction>> {
   const found = new Map<string, FeedTransaction>();
   for (let start = 0; start < hashes.length; start += BATCH) {
@@ -153,6 +157,7 @@ async function transactionsByHash(
         )
         .join(" ")}}`,
       Object.fromEntries(batch.map((h, i) => [`h${i}`, h])),
+      signal,
     );
     for (const [i, hash] of batch.entries()) {
       const tx = (data[`t${i}`] ?? []).find((t) => t.raw !== undefined && t.transactionResult);
@@ -174,51 +179,84 @@ async function transactionsByHash(
 }
 
 /**
- * Every call on `exchange` from block `from` up to its latest call when this starts, in order,
- * each passed to `onAction` until it returns true.
+ * The exchange's state after each of these blocks, by height, from the transaction of the last of
+ * `calls` in each: the indexer gives every call in a block the state after the block's last.
  */
-async function readActions<A extends Light>(
+async function statesAfter(
+  indexer: Indexer,
+  exchange: string,
+  calls: ListedCall[],
+  signal?: AbortSignal,
+): Promise<Map<number, string>> {
+  const lasts = [...new Map(calls.map((c) => [c.height, c])).values()];
+  const states = new Map<number, string>();
+  type Listed = {
+    block?: { height: number };
+    contractActions?: { address: string; state: string }[];
+  };
+  for (let start = 0; start < lasts.length; start += BATCH) {
+    const batch = lasts.slice(start, start + BATCH);
+    const data = await query<Record<string, Listed[]>>(
+      indexer,
+      `query(${batch.map((_, i) => `$h${i}:HexEncoded!`).join(",")}){${batch
+        .map(
+          (_, i) =>
+            `t${i}:transactions(offset:{hash:$h${i}}){block{height} contractActions{address state}}`,
+        )
+        .join(" ")}}`,
+      Object.fromEntries(batch.map((c, i) => [`h${i}`, c.hash])),
+      signal,
+    );
+    for (const [i, call] of batch.entries()) {
+      const tx = (data[`t${i}`] ?? []).find((t) => t.block?.height === call.height);
+      const state = tx?.contractActions
+        ?.filter((a) => a.address.toLowerCase() === exchange)
+        .at(-1)?.state;
+      if (state === undefined)
+        throw new IndexerError(
+          `The indexer has no state of the exchange after block ${call.height}`,
+        );
+      states.set(call.height, state);
+    }
+  }
+  return states;
+}
+
+/**
+ * Every call on `exchange` from block `from` up to its latest call when this starts, in order,
+ * each passed to `onAction` until it returns true, with the state after its block.
+ */
+async function readActions(
   indexer: Indexer,
   exchange: string,
   from: number,
-  fields: string,
-  onAction: (action: A) => boolean | Promise<boolean>,
+  onAction: (action: Action) => boolean | Promise<boolean>,
   signal?: AbortSignal,
-): Promise<number> {
-  const { contractAction: latest } = await query<{
-    contractAction: {
-      transaction: {
-        hash: string;
-        block: { height: number };
-        contractActions: { address: string }[];
-      };
-    } | null;
-  }>(
+): Promise<void> {
+  await contractCalls<{ state: string }>(
     indexer,
-    "query($a:HexEncoded!){contractAction(address:$a){" +
-      "transaction{hash block{height} contractActions{address}}}}",
-    { a: exchange },
-  );
-  const last = latest?.transaction;
-  if (last === undefined || last.block.height < from) return from;
-  // The last transaction may call the exchange more than once, and each call is an action.
-  const calls = Math.max(
-    1,
-    last.contractActions.filter((c) => c.address.toLowerCase() === exchange).length,
-  );
-  let seen = 0;
-  await subscribe<{ contractActions: A }>(
-    indexer,
-    `subscription($a:HexEncoded!,$h:Int!){contractActions(address:$a,offset:{height:$h}){${fields}}}`,
-    { a: exchange, h: from },
-    async ({ contractActions: action }) => {
-      if (await onAction(action)) return true;
-      if (action.transaction.hash === last.hash) seen++;
-      return seen === calls;
+    exchange,
+    from,
+    async (calls) => {
+      // Read from the chain's start, the state comes with each call.
+      const needed = calls.filter((c) => c.action === undefined);
+      const states = await statesAfter(indexer, exchange, needed, signal);
+      for (const call of calls) {
+        const action: Action = {
+          ...(call.entryPoint === undefined ? {} : { entryPoint: call.entryPoint }),
+          state: call.action?.state ?? states.get(call.height)!,
+          transaction: {
+            hash: call.hash,
+            block: { height: call.height, timestamp: call.timestamp },
+          },
+        };
+        if (await onAction(action)) return true;
+      }
+      return false;
     },
     signal,
+    "state",
   );
-  return last.block.height;
 }
 
 /** The first block at or after `time`, and the one before it, found by their timestamps. */
@@ -359,14 +397,13 @@ export class PoolFeed {
     let block: Action[] = [];
     let held: Action[][] = [];
     const flush = async () => {
-      taken += await this.take(held);
+      taken += await this.take(held, signal);
       held = [];
     };
-    await readActions<Action>(
+    await readActions(
       this.options.indexer,
       this.exchange,
       Math.max(this.from, this.stats.height + 1),
-      ACTION_FIELDS,
       async (action) => {
         const height = action.transaction.block.height;
         if (height <= this.stats.height) return false;
@@ -382,7 +419,8 @@ export class PoolFeed {
       },
       signal,
     );
-    // The read ended at the exchange's latest call, so the last block is whole too.
+    // The read ended at the end of a block: the exchange's latest call's, or one before a block
+    // the indexer doesn't serve yet. So the last block is whole too.
     if (block.length > 0) held.push(block);
     await flush();
     if (taken > 0) for (const listener of this.listeners) listener();
@@ -390,7 +428,7 @@ export class PoolFeed {
   }
 
   // Decodes held blocks, with the entries their transactions published, and feeds them in order.
-  private async take(blocks: Action[][]): Promise<number> {
+  private async take(blocks: Action[][], signal?: AbortSignal): Promise<number> {
     const hashes = [
       ...new Set(
         blocks
@@ -399,7 +437,7 @@ export class PoolFeed {
           .map((a) => a.transaction.hash),
       ),
     ];
-    const txs = await transactionsByHash(this.options.indexer, hashes);
+    const txs = await transactionsByHash(this.options.indexer, hashes, signal);
     this.fetched += txs.size;
     let taken = 0;
     for (const actions of blocks) {
@@ -453,59 +491,65 @@ export class PoolFeed {
     );
     const { height, before } = await blockAt(indexer, tip.timestamp - history, tip);
     if (before !== undefined) {
-      const { contract } = await query<{ contract: { state: string } | null }>(
+      // The exchange's calls up to then, listed from the chain's start: the state then is the one
+      // after the last of them, and the entries queued or resting then were published in those
+      // before. It isn't asked for as of a height, which Blockfrost's indexer may not serve.
+      const calls: ListedCall[] = [];
+      const { next, whole } = await contractCalls(
         indexer,
-        "query($a:HexEncoded!,$h:Int!){contract(address:$a,offset:{height:$h}){state}}",
-        { a: this.exchange, h: before.height },
+        this.exchange,
+        0,
+        (page) => {
+          for (const call of page) {
+            if (call.height > before.height) return true;
+            calls.push(call);
+          }
+          return false;
+        },
+        signal,
       );
-      // Not yet deployed then, so the history read starts with its deployment.
-      if (contract !== null) {
-        this.state = contract.state;
+      if (!whole && next <= before.height)
+        throw new IndexerError(`The indexer doesn't serve block ${next} yet`);
+      const last = calls.at(-1);
+      // None, if not yet deployed then, so the history read starts with its deployment.
+      if (last !== undefined) {
+        const state = (await statesAfter(indexer, this.exchange, [last], signal)).get(last.height)!;
+        this.state = state;
         this.stats.begin({
           height: before.height,
           time: before.timestamp,
-          ...exchangeIn(contract.state),
+          ...exchangeIn(state),
           joined: [],
         });
-        await this.findEntries(before.height + 1, signal);
+        await this.findEntries(calls, before.height + 1);
       }
     }
     this.from = height;
     this.started = true;
   }
 
-  // Reads back from `end` in ever longer stretches until every entry queued or resting at the
-  // start has been found, or the exchange's deployment is reached. An entry that rests is found by
-  // following its order from where it was placed through what each settlement left of it, which
-  // may be in stretches read before or after its placement's, so each stretch's entries and rests
-  // are kept until the end.
-  private async findEntries(end: number, signal?: AbortSignal) {
+  // Reads back from `end` through `calls`, the exchange's calls before it, in ever longer stretches
+  // until every entry queued or resting at the start has been found, or the exchange's deployment
+  // is reached. An entry that rests is found by following its order from where it was placed
+  // through what each settlement left of it, which may be in stretches read before or after its
+  // placement's, so each stretch's entries and rests are kept until the end.
+  private async findEntries(calls: ListedCall[], end: number) {
     const missing = this.stats.missing();
     const known = new Map<bigint, Entry>();
     const rests: Rested[] = [];
     let [hi, span] = [end, 1_000];
     while (missing.size > 0 && hi > 0) {
       const lo = Math.max(0, hi - span);
-      const hashes: string[] = [];
-      await readActions<Light>(
-        this.options.indexer,
-        this.exchange,
-        lo,
-        LIGHT_FIELDS,
-        (action) => {
-          if (action.transaction.block.height >= hi) return true;
-          if (JOINS.has(action.entryPoint ?? "")) hashes.push(action.transaction.hash);
-          return false;
-        },
-        signal,
-      );
+      const hashes = calls
+        .filter((c) => c.height >= lo && c.height < hi && JOINS.has(c.entryPoint ?? ""))
+        .map((c) => c.hash);
       const txs = await transactionsByHash(this.options.indexer, [...new Set(hashes)]);
       this.fetched += txs.size;
       for (const tx of txs.values()) {
-        const calls = this.callsOf(tx);
-        for (const p of entriesPublished(calls, this.exchange))
+        const txCalls = this.callsOf(tx);
+        for (const p of entriesPublished(txCalls, this.exchange))
           known.set(idOf(p), asPlaced({ ...p, id: idOf(p) }));
-        for (const settled of settlesOfCalls(calls, this.exchange))
+        for (const settled of settlesOfCalls(txCalls, this.exchange))
           rests.push({ kind: "rests", ...settled });
       }
       // Each pass follows every entry one rest further, until none moves on.

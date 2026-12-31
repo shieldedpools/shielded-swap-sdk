@@ -206,7 +206,7 @@ may not be `ticket.pool`. `ready` lists the coins not yet collected. Anyone can 
 identical copy of an order; a copy's payouts go to the same key, and are counted too. `collect` moves them into the
 connected wallet in one transaction, whose fee the wallet pays; the wallet then shows them as any
 other coin. A tracker reads only what's new on each poll, and one poll serves any number of
-tickets.
+tickets: see [Reading the indexer](#reading-the-indexer).
 
 ## Errors
 
@@ -285,6 +285,29 @@ reads it once and serves the answers over GraphQL: `SDL` is its schema, the wire
 shows. `FeedSource` chooses between the two at each read: a service while its answers can be used,
 and otherwise the chain, read on from where it left off.
 
+## Reading the indexer
+
+The tracker, the book and `PoolFeed` read the exchange's calls one way, which works with an indexer
+that, as Blockfrost's does, serves the `contractActions` subscription only from the chain's start.
+Each read first asks for the exchange's latest call; if it's older than what's been read, that one
+request is all. A gap of up to 100 blocks is read block by block, 10 blocks to a query, and then
+the transactions it needs by hash, a few to a query. A longer one, such as after a day offline, is
+read through the subscription from the chain's start, which sends only each call's transaction and
+block, the calls before the gap skipped, and the transactions are then fetched by hash; a first
+read from the start takes each call whole from it instead. A read stops before a block the indexer
+doesn't serve yet, and the next goes on from there. If a call the indexer said is there can't be
+found, the read fails with an `IndexerError`, and the next tries again. A feed told to read less
+than the whole history works out the state it starts from from the exchange's last call before
+then, not by asking for the state as of a height.
+
+Following polls over HTTP. A subscription is opened only to catch up on a long gap or to ask which
+coins were spent, and closed once it's read. A request the indexer refuses as one too many (429)
+is tried again after the Retry-After it gives, a minute at most; a subscription it closes for
+going over its limit (1008), or refuses, is opened again after a wait that doubles each time,
+going on from the block after the last one it handed over, and a few failures in a row fail the
+read. Aborting a read stops it at once, waiting or not. An indexer's address may carry its key, as
+a query parameter or as the first label of its host; errors never contain the address.
+
 ## Known limits
 
 - Collecting reads the indexer's collapsed tree updates, not every event, so it stays cheap on a
@@ -336,7 +359,8 @@ local deployment.
 
 `@shieldedpools/swap-sdk/test/*` is the unit tests' support, such as `statsChain` and
 `fakeIndexer`, for other repositories' tests to use from a checkout of this one. It isn't in the
-published package.
+published package. `fakeIndexer` answers the queries above, block by block and by hash, and with
+`served.blockfrost` its subscription sends nothing when asked from a height, as Blockfrost's.
 
 ## License
 

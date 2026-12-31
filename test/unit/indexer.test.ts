@@ -1,9 +1,9 @@
-// Reading the exchange's transactions over a connection that's cut off or goes silent.
+// Subscriptions over a connection that goes silent, and nullifiers asked for a few at a time.
+// Reading the exchange's calls is tested in contractCalls.test.ts.
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 
 import { nullifierTransactions, subscribe } from "../../src/indexer.ts";
-import { Tracker } from "../../src/payouts.ts";
 
 const indexer = { http: "http://indexer.test", ws: "ws://indexer.test" };
 const real = { WebSocket: globalThis.WebSocket, fetch: globalThis.fetch };
@@ -77,34 +77,5 @@ describe("nullifierTransactions", () => {
       prefixes,
     );
     assert.deepEqual(await nullifierTransactions(indexer, [], 0, 1), []);
-  });
-});
-
-describe("Tracker", () => {
-  it("goes on from where a read was cut off", async () => {
-    const heights = [10, 11, 12, 13];
-    const tx = (height: number) => ({
-      hash: `h${height}`,
-      raw: "",
-      block: { height },
-      transactionResult: { status: "FAILURE", segments: null },
-    });
-    globalThis.fetch = (async () =>
-      Response.json({ data: { contractAction: { transaction: tx(13) } } })) as typeof fetch;
-    const asked: number[] = [];
-    serve(({ h }, send, close) => {
-      asked.push(h);
-      const rest = heights.filter((x) => x >= h);
-      // The first connection drops after two.
-      for (const x of asked.length === 1 ? rest.slice(0, 2) : rest)
-        send({ contractActions: { transaction: tx(x) } });
-      if (asked.length === 1) setTimeout(close, 10);
-    });
-    const tracker = new Tracker({ indexer, networkId: "undeployed" } as never, "ab".repeat(32));
-    const inside = tracker as unknown as { exchange: object; scan(from: number): Promise<unknown> };
-    inside.exchange = { address: "ab".repeat(32), wrapper: "cd".repeat(32) };
-    await assert.rejects(inside.scan(10), /closed the subscription/);
-    await inside.scan(10);
-    assert.deepEqual(asked, [10, 11]);
   });
 });
