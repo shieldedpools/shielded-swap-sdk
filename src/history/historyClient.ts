@@ -13,6 +13,7 @@ import {
   joinCandles,
   joinTvl,
   readLifetime,
+  readPair,
   readReal,
   readSettlement,
   readStats,
@@ -20,19 +21,21 @@ import {
   type TvlSlice,
   type WireLifetime,
   type WireDayRange,
+  type WirePair,
   type WireSettlement,
   type WireStats,
   type WireTrade,
 } from "./historyWire.ts";
 import { type Candle, type DayRange, type Interval, TRADE_PAGE } from "./market.ts";
-import type {
-  Lifetime,
-  PoolStatsResult,
-  PricePoint,
-  Settlement,
-  Trade,
-  TvlPoint,
-  Valuation,
+import {
+  type Lifetime,
+  pairKey,
+  type PoolStatsResult,
+  type PricePoint,
+  type Settlement,
+  type Trade,
+  type TvlPoint,
+  type Valuation,
 } from "./poolStats.ts";
 
 /** How long since the service last read the chain before its answers are too old to show. */
@@ -42,7 +45,8 @@ export interface ServiceStatus {
   ready: boolean;
   error: string | null;
   exchange: string;
-  valuation: { quote: string; references: { token: string; pool: string }[] };
+  /** The quote token, and the other tokens valued, each through its pair with it. */
+  valuation: { quote: string; tokens: string[] };
   height: number;
   time: number;
   at: number;
@@ -51,23 +55,22 @@ export interface ServiceStatus {
 }
 
 const STATUS =
-  "status{ready error exchange valuation{quote references{token pool}} " +
-  "height time at age orderFee}";
+  "status{ready error exchange valuation{quote tokens} " + "height time at age orderFee}";
 const PRICE = "{num den}";
 const POOL =
-  "pool tvl volume{amount complete} yield{kind history rate window complete} " +
-  `dayPrices{t price${PRICE}}`;
+  "pool tokenA tokenB tvl volume{amount complete} yield{kind history rate window complete}";
+const PAIR = `first second dayPrices{t price${PRICE}}`;
 const TRADE = `time height id seq forward amountIn amountOut a b before${PRICE} after${PRICE}`;
 
-/** Everything the pools list asks: every pool's figures. */
-export const FIGURES_QUERY = `query Figures{${STATUS} pools{${POOL}}}`;
+/** Everything the pools list asks: every pool's figures, and every pair's price for its change. */
+export const FIGURES_QUERY = `query Figures{${STATUS} pools{${POOL}} pairs{${PAIR}}}`;
 
 export const MARKET_QUERY =
-  "query Market($first:String!,$second:String!,$pricePool:String!,$interval:String!," +
+  "query Market($first:String!,$second:String!,$interval:String!," +
   "$decimalsA:Int!,$decimalsB:Int!,$quoteSide:String!,$offset:Int!,$limit:Int!,$since:Float){" +
-  `${STATUS} market(first:$first,second:$second,pricePool:$pricePool,interval:$interval,` +
+  `${STATUS} market(first:$first,second:$second,interval:$interval,` +
   "decimalsA:$decimalsA,decimalsB:$decimalsB,quoteSide:$quoteSide){count failed cutBefore from " +
-  `day{high${PRICE} low${PRICE} from complete} ` +
+  `day{high${PRICE} low${PRICE} from} ` +
   `trades(offset:$offset,limit:$limit){${TRADE}} ` +
   "candles(since:$since){step first last open head from bars{time high low close volume trades}}}}";
 
@@ -140,11 +143,12 @@ export function whyUnusable(
   if (!status.ready) return passing("it's still reading the history");
   if (status.exchange !== page.exchange)
     return { why: "it follows another exchange", lasting: true };
-  const references = new Map(status.valuation.references.map((r) => [r.token, r.pool]));
+  // The same tokens, whatever order they're listed in.
+  const tokens = new Set(status.valuation.tokens);
   const same =
     status.valuation.quote === page.valuation.quote &&
-    references.size === page.valuation.references.size &&
-    [...page.valuation.references].every(([token, pool]) => references.get(token) === pool);
+    tokens.size === page.valuation.tokens.size &&
+    [...page.valuation.tokens].every((token) => tokens.has(token));
   if (!same) return { why: "it values amounts otherwise", lasting: true };
   if (status.age === null || status.age > STALE_MS)
     return passing("it hasn't read the chain lately");
@@ -172,27 +176,38 @@ export async function latestCall(indexer: Indexer, exchange: string): Promise<nu
 /** What every page reads of the pools' figures: PoolStats in the page, or a service's answer. */
 export interface FiguresReader {
   stats(pool: string, now: number): PoolStatsResult | undefined;
-  prices(pool: string): readonly PricePoint[];
+  /** A pair's price points, in the order asked, as PoolStats' pairPrices. */
+  pairPrices(first: string, second: string): readonly PricePoint[];
 }
 
 /**
  * The pools' figures as a service worked them out at its `at`, which the page shows as its now:
- * `stats` is asked at that, so its `now` is that already, and `prices` has the points the day's
- * change is worked out from at that.
+ * `stats` is asked at that, so its `now` is that already, and `pairPrices` has the points the
+ * day's change is worked out from at that.
  */
 export class ServedFigures implements FiguresReader {
-  private readonly pools: Map<string, { stats: PoolStatsResult; prices: PricePoint[] }>;
+  private readonly pools: Map<string, PoolStatsResult>;
+  private readonly pairs: Map<string, { first: string; points: PricePoint[] }>;
 
-  constructor(pools: readonly WireStats[]) {
+  constructor(pools: readonly WireStats[], pairs: readonly WirePair[]) {
     this.pools = new Map(pools.map((p) => [p.pool, readStats(p)]));
+    this.pairs = new Map(
+      pairs.map((w) => {
+        const p = readPair(w);
+        return [pairKey(p.first, p.second), { first: p.first.toLowerCase(), points: p.points }];
+      }),
+    );
   }
 
   stats(pool: string): PoolStatsResult | undefined {
-    return this.pools.get(pool.toLowerCase())?.stats;
+    return this.pools.get(pool.toLowerCase());
   }
 
-  prices(pool: string): readonly PricePoint[] {
-    return this.pools.get(pool.toLowerCase())?.prices ?? [];
+  pairPrices(first: string, second: string): readonly PricePoint[] {
+    const pair = this.pairs.get(pairKey(first, second));
+    if (pair === undefined) return [];
+    if (pair.first === first.toLowerCase()) return pair.points;
+    return pair.points.map((p) => ({ t: p.t, price: { num: p.price.den, den: p.price.num } }));
   }
 }
 
@@ -201,23 +216,25 @@ export async function askFigures(
   client: HistoryClient,
   signal?: AbortSignal,
 ): Promise<{ status: ServiceStatus; figures: ServedFigures | undefined }> {
-  const data = await client.ask<{ status: ServiceStatus; pools: WireStats[] | null }>(
-    FIGURES_QUERY,
-    {},
-    signal,
-  );
+  const data = await client.ask<{
+    status: ServiceStatus;
+    pools: WireStats[] | null;
+    pairs: WirePair[] | null;
+  }>(FIGURES_QUERY, {}, signal);
   return {
     status: data.status,
-    figures: data.pools === null ? undefined : new ServedFigures(data.pools),
+    figures:
+      data.pools === null || data.pairs === null
+        ? undefined
+        : new ServedFigures(data.pools, data.pairs),
   };
 }
 
 /** What a pair's market is asked for: all public, and the same for whoever asks. */
 export interface MarketSpec {
-  /** The pair's tokens, by raw type, in its order, and its price pool. */
+  /** The pair's tokens, by raw type, in its order. */
   first: string;
   second: string;
-  pricePool: string;
   interval: Interval;
   decimalsA: number;
   decimalsB: number;

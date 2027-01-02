@@ -1,6 +1,7 @@
-// The exchange's history, worked out from the chain alone: the pools' figures, each pair's trades
-// and candles, and the wire format and client of a history service that serves them. Unlike the
-// SDK's root, nothing here needs a wallet, so a page and a server can both use it.
+// The exchange's history, worked out from the chain alone: the pools' figures, each pair's price,
+// combined from all its pools, its trades and candles, and the wire format and client of a history
+// service that serves them. Unlike the SDK's root, nothing here needs a wallet, so a page and a
+// server can both use it.
 export { checkShape, type Shape } from "./shape.ts";
 export {
   type ChainBlock,
@@ -12,6 +13,7 @@ export {
   PoolStats,
   type PoolStatsResult,
   type PoolYield,
+  PRICE_POINTS,
   type PricePoint,
   type Settlement,
   SNAPSHOT_VERSION,
@@ -32,6 +34,7 @@ export {
   dayChange,
   dayRange,
   type DayRange,
+  type Drawn,
   INTERVALS,
   type Interval,
   invert,
@@ -54,6 +57,8 @@ export {
   sliceTvl,
   wireDayRange,
   wireLifetime,
+  wirePair,
+  type WirePair,
   wireSettlement,
   type WireSettlement,
   wireStats,
@@ -82,7 +87,8 @@ export {
   whyUnusable,
 } from "./historyClient.ts";
 export { FeedSource, type FeedState, GRACE_MS, type SourceOptions } from "./feedSource.ts";
-export { type PricePool, pricePoolFor, type ValuationConfig, valuationOf } from "./valuation.ts";
+export { type Pair, pairFor, type ValuationConfig, valuationOf } from "./valuation.ts";
+export { pairPrice, type PricedPool } from "./pairPrice.ts";
 // What a service of the history needs of the rest of the SDK.
 export { fromHex, toHex } from "../hex.ts";
 export { type Indexer, query } from "../indexer.ts";

@@ -26,7 +26,7 @@ const newFeed = (history?: number) =>
   new PoolFeed({
     indexer,
     exchange: recorded.exchange,
-    valuation: { quote: recorded.quote, references: new Map([[recorded.other, recorded.first]]) },
+    valuation: { quote: recorded.quote, tokens: new Set([recorded.other]) },
     calls: unprovenCalls,
     ...(history === undefined ? {} : { history }),
   });

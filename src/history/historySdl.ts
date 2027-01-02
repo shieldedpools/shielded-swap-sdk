@@ -20,14 +20,18 @@ export const SDL = /* GraphQL */ `
     """
     pools(ids: [String!]): [PoolFigures!]
     """
-    A pair's market: every pool of the pair's trades over the week, and the candles of its price
-    pool's price with all their volume, in the pair's order, \`first\` per \`second\`. Null if no pool
-    of the pair is known.
+    Every pair of tokens with a pool, each with the price points its change over a day at \`at\`
+    is worked out from. Null before the service is ready.
+    """
+    pairs: [PairPrices!]
+    """
+    A pair's market: every pool of the pair's trades over the week, and the candles of the pair's
+    price, combined from all its pools, with all their volume, in the pair's order, \`second\` per
+    \`first\`. Null if no pool of the pair is known.
     """
     market(
       first: String!
       second: String!
-      pricePool: String!
       """
       1m, 5m, 15m, 1h, 4h or 1D.
       """
@@ -84,22 +88,39 @@ export const SDL = /* GraphQL */ `
   }
 
   type Valuation {
+    """
+    The raw type of the token values are given in.
+    """
     quote: String!
-    references: [Reference!]!
-  }
-
-  type Reference {
-    token: String!
-    pool: String!
+    """
+    The other tokens valued, by raw type, each at its pair's price with the quote token, combined
+    from all the pair's pools.
+    """
+    tokens: [String!]!
   }
 
   type PoolFigures {
     pool: String!
+    """
+    The pool's tokens, by raw type in lower-case hex, in its own order: its prices are \`tokenB\`
+    per \`tokenA\`.
+    """
+    tokenA: String!
+    tokenB: String!
     tvl: Amount
     volume: Volume
     yield: Yield!
+  }
+
+  type PairPrices {
     """
-    Of the pool's price points, those its change over a day at \`at\` is worked out from.
+    The pair's tokens by raw type, the lower first: its prices are \`second\` per \`first\`.
+    """
+    first: String!
+    second: String!
+    """
+    Of the pair's price points, combined from all its pools, those its change over a day at
+    \`at\` is worked out from.
     """
     dayPrices: [PricePoint!]!
   }
@@ -142,7 +163,7 @@ export const SDL = /* GraphQL */ `
     cutBefore: Float
     from: Float!
     """
-    The price pool's range over the last day. Null if it isn't known.
+    The pair's price's range over the last day. Null if it isn't known.
     """
     day: DayRange
     """
@@ -150,8 +171,8 @@ export const SDL = /* GraphQL */ `
     """
     trades(offset: Int! = 0, limit: Int! = 10): [Trade!]!
     """
-    The candles, or for a page that has them, from \`since\` on and those trades leaving the week can
-    change. Null if the price pool isn't known.
+    The candles, or for a page that has them, from \`since\` on and those that price points or
+    trades leaving the week can change. Null if the pair has no price.
     """
     candles(since: Float): Candles
   }
@@ -160,13 +181,9 @@ export const SDL = /* GraphQL */ `
     high: Price!
     low: Price!
     """
-    A day ago, or when its trades are known from if that's later.
+    A day ago, or when the pair's price is known from if that's later.
     """
     from: Float!
-    """
-    False if some of its trades since then couldn't be read.
-    """
-    complete: Boolean!
   }
 
   type Trade {

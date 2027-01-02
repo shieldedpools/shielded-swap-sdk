@@ -5,7 +5,9 @@ import {
   dayPrices,
   joinCandles,
   joinTvl,
+  readDayRange,
   readLifetime,
+  readPair,
   readReal,
   readSettlement,
   readStats,
@@ -13,20 +15,27 @@ import {
   real,
   sliceCandles,
   sliceTvl,
+  wireDayRange,
   wireLifetime,
+  wirePair,
   wireSettlement,
   wireStats,
   wireTrade,
 } from "../../src/history/historyWire.ts";
 import {
+  askFigures,
   askSettlements,
   DAY_FEES_CHUNK,
   dayFeesQuery,
   DayFeesWatch,
+  FIGURES_QUERY,
   HistoryClient,
+  MARKET_QUERY,
   sameDayFees,
+  type ServiceStatus,
   SETTLEMENT_HEIGHTS,
   SETTLEMENTS_QUERY,
+  whyUnusable,
 } from "../../src/history/historyClient.ts";
 import { type Candle, dayChange } from "../../src/history/market.ts";
 import {
@@ -50,14 +59,28 @@ describe("the history service's answers as they travel", () => {
       volume: { amount: BIG * 3n, complete: false },
       yield: { kind: "annual", rate: 0.123456789012345, window: 7 * DAY, complete: true },
     };
-    const prices: PricePoint[] = [{ t: 5, price: { num: BIG, den: BIG + 1n } }];
-    assert.deepEqual(readStats(travel(wireStats("ab", stats, prices))), { stats, prices });
+    const terms = { tokenA: new Uint8Array(32).fill(0xab), tokenB: new Uint8Array(32).fill(1) };
+    const figures = travel(wireStats("ab", terms, stats));
+    // Each pool says its tokens, so a page can name the pools it doesn't know of.
+    assert.deepEqual([figures.tokenA, figures.tokenB], ["ab".repeat(32), "01".repeat(32)]);
+    assert.deepEqual(readStats(figures), stats);
     const young: PoolStatsResult = {
       tvl: undefined,
       volume: undefined,
       yield: { kind: "too new", history: 1_234 },
     };
-    assert.deepEqual(readStats(travel(wireStats("ab", young, []))).stats, young);
+    assert.deepEqual(readStats(travel(wireStats("ab", terms, young))), young);
+    const points: PricePoint[] = [
+      { t: 5, price: { num: BIG, den: BIG + 1n } },
+      { t: 6.5, price: { num: 3n, den: BIG * BIG } },
+    ];
+    assert.deepEqual(readPair(travel(wirePair("aa", "bb", points))), {
+      first: "aa",
+      second: "bb",
+      points,
+    });
+    const day = { high: { num: BIG, den: 3n }, low: { num: 1n, den: BIG }, from: 77 };
+    assert.deepEqual(readDayRange(travel(wireDayRange(day))), day);
     const trade: Trade = {
       time: 1_800_000_000_123,
       height: 77,
@@ -99,12 +122,11 @@ describe("the history service's answers as they travel", () => {
       price: { num: BigInt(100 + ((i * 37) % 23)), den: 100n },
     }));
     const now = { num: 111n, den: 100n };
-    for (const at of [t0 + 3 * HOUR, t0 + DAY, t0 + 30 * HOUR + 5, t0 + 59 * HOUR])
-      for (const flipped of [false, true]) {
-        const kept = dayPrices(points, at);
-        assert.ok(kept.length <= 2);
-        assert.deepEqual(dayChange(kept, now, at, flipped), dayChange(points, now, at, flipped));
-      }
+    for (const at of [t0 + 3 * HOUR, t0 + DAY, t0 + 30 * HOUR + 5, t0 + 59 * HOUR]) {
+      const kept = dayPrices(points, at);
+      assert.ok(kept.length <= 2);
+      assert.deepEqual(dayChange(kept, now, at), dayChange(points, now, at));
+    }
     assert.deepEqual(dayPrices([], t0), []);
   });
 });
@@ -363,5 +385,82 @@ describe("what settlements paid out, asked of the service", () => {
     const service = serve();
     assert.deepEqual(await using(service, () => askSettlements(client, [])), []);
     assert.equal(service.asked.length, 0);
+  });
+});
+
+describe("the pools' figures, asked of the service", () => {
+  const [night, usd, btc] = ["00".repeat(32), "ac".repeat(32), "b7".repeat(32)];
+  const status = (valuation: ServiceStatus["valuation"]): ServiceStatus => ({
+    ready: true,
+    error: null,
+    exchange: "ee".repeat(32),
+    valuation,
+    height: 10,
+    time: 1_000,
+    at: 1_500,
+    age: 100,
+    orderFee: null,
+  });
+  const page = {
+    exchange: "ee".repeat(32),
+    valuation: { quote: usd, tokens: new Set([night, btc]) },
+  };
+
+  it("are usable only from a service that values the same tokens, in whatever order", () => {
+    assert.equal(whyUnusable(status({ quote: usd, tokens: [btc, night] }), page, 10), undefined);
+    for (const valuation of [
+      { quote: usd, tokens: [night] },
+      { quote: usd, tokens: [night, btc, "cc".repeat(32)] },
+      { quote: usd, tokens: [night, night] },
+      { quote: night, tokens: [usd, btc] },
+    ])
+      assert.deepEqual(whyUnusable(status(valuation), page, 10), {
+        why: "it values amounts otherwise",
+        lasting: true,
+      });
+  });
+
+  it("bring each pair's price points, in whichever order they're asked for", async () => {
+    const points: PricePoint[] = [
+      { t: 100, price: { num: 4n, den: 100n } },
+      { t: 900, price: { num: BIG, den: 3n } },
+    ];
+    const asked: string[] = [];
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (_url: unknown, init: { body: string }) => {
+      asked.push((JSON.parse(init.body) as { query: string }).query);
+      const data = {
+        status: status({ quote: usd, tokens: [night] }),
+        pools: [
+          wireStats(
+            "01".repeat(32),
+            { tokenA: new Uint8Array(32), tokenB: new Uint8Array(32) },
+            {
+              tvl: 5n,
+              volume: undefined,
+              yield: { kind: "too new", history: 1 },
+            },
+          ),
+        ],
+        pairs: [wirePair(night, usd, points)],
+      };
+      return new Response(JSON.stringify({ data }));
+    }) as unknown as typeof fetch;
+    try {
+      const { figures } = await askFigures(new HistoryClient("http://service.test/graphql"));
+      assert.deepEqual(asked, [FIGURES_QUERY]);
+      assert.equal(figures!.stats("01".repeat(32).toUpperCase())!.tvl, 5n);
+      assert.deepEqual(figures!.pairPrices(night, usd), points);
+      assert.deepEqual(
+        figures!.pairPrices(usd.toUpperCase(), night),
+        points.map((p) => ({ t: p.t, price: { num: p.price.den, den: p.price.num } })),
+      );
+      assert.deepEqual(figures!.pairPrices(night, btc), []);
+    } finally {
+      globalThis.fetch = real;
+    }
+    // No pool names a pair's price any more.
+    assert.ok(!MARKET_QUERY.includes("pricePool"));
+    assert.match(FIGURES_QUERY, /pairs\{first second dayPrices\{t price\{num den\}\}\}/);
   });
 });

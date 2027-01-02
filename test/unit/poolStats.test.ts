@@ -4,6 +4,7 @@ import { describe, it } from "node:test";
 import { toHex } from "../../src/hex.ts";
 import {
   liquidityOf,
+  type Price,
   type Reserves,
   rangeBetween,
   settleOrder,
@@ -11,6 +12,7 @@ import {
   type Terms,
 } from "../../src/math.ts";
 import { bytes, Chain } from "../support/statsChain.ts";
+import { pairPrice } from "../../src/history/pairPrice.ts";
 import {
   type ChainBlock,
   DAY,
@@ -35,14 +37,8 @@ const REVERSED = "02".repeat(32);
 const BTC = bytes(0xb7);
 const BTC_POOL = "05".repeat(32);
 const T0 = 1_800_000_000_000;
-// sUSD is the quote token, sNIGHT is priced by the main pool, and sBTC by its own pool.
-const VALUATION = {
-  quote: toHex(USD),
-  references: new Map([
-    [toHex(NIGHT), MAIN],
-    [toHex(BTC), BTC_POOL],
-  ]),
-};
+// sUSD is the quote token, and sNIGHT and sBTC are valued at their pairs' prices with it.
+const VALUATION = { quote: toHex(USD), tokens: new Set([toHex(NIGHT), toHex(BTC)]) };
 
 // The local stack's pool: 0.01 to 0.16 sUSD per sNIGHT, both with 6 decimals.
 const termsOf = (
@@ -83,6 +79,7 @@ function started(fee = 30n) {
 }
 
 const NIGHT_1K = 1_000_000_000n;
+const samePrice = (x: Price, y: Price) => x.num * y.den === y.num * x.den;
 const USD_40 = 40_000_000n;
 
 describe("volume", () => {
@@ -458,24 +455,30 @@ describe("feeding", () => {
     assert.deepEqual(stats.replays, { matched: 4, failed: 0 });
   });
 
-  it("keeps at most a set number of price points", () => {
+  it("keeps at most a set number of a pair's price points, and says when some were dropped", () => {
     const { chain, stats } = started();
+    const [night, usd] = [toHex(NIGHT), toHex(USD)];
+    let t = T0;
     for (let i = 0; i < PRICE_POINTS + 20; i++) {
       chain.order(MAIN, i % 2 === 0, i % 2 === 0 ? NIGHT_1K : USD_40);
-      stats.add(chain.block(T0 + i * 12_000 + 6_000));
+      stats.add(chain.block((t += 6_000)));
       chain.settle(MAIN);
-      stats.add(chain.block(T0 + i * 12_000 + 12_000));
+      stats.add(chain.block((t += 6_000)));
     }
-    const prices = stats.prices(MAIN);
+    const prices = stats.pairPrices(night, usd);
     assert.equal(prices.length, PRICE_POINTS);
     const held = chain.pools.get(MAIN)!;
-    assert.deepEqual(prices.at(-1)!.price, spotPrice(held.terms, held.held));
+    assert.ok(samePrice(prices.at(-1)!.price, spotPrice(held.terms, held.held)));
+    const [pair] = stats.pairList();
+    assert.deepEqual(pair, { first: night, second: usd, cutBefore: prices[0]!.t - 12_000 });
   });
 });
 
 describe("value locked", () => {
-  it("values a pool's sNIGHT at the configured pool's price, not its own", () => {
+  it("values a pool's sNIGHT at its pair's price, which a pool at a silly price barely moves", () => {
     const { chain, stats } = started();
+    const main = chain.pools.get(MAIN)!;
+    const before = spotPrice(main.terms, main.held);
     // Someone's pool at 1,000 sUSD per sNIGHT, with 1 sNIGHT and 1,000 sUSD in it.
     const absurd = "03".repeat(32);
     const range = rangeBetween({ num: 100n, den: 1n }, { num: 10_000n, den: 1n });
@@ -483,9 +486,11 @@ describe("value locked", () => {
     stats.add(chain.block(T0 + 6_000));
     const own = spotPrice(chain.pools.get(absurd)!.terms, chain.pools.get(absurd)!.held);
     assert.ok(own.num / own.den > 100n);
-    // 1,000 sUSD and 1 sNIGHT at about 0.04.
-    const main = chain.pools.get(MAIN)!;
-    const price = spotPrice(main.terms, main.held);
+    // Brought down to the main pool's price, it would buy about 3 sNIGHT with its 1,000 sUSD, 2
+    // more than it has, which moves the main pool's price by about 2 sNIGHT's worth.
+    const price = stats.pairPriceNow(toHex(NIGHT), toHex(USD))!;
+    const moved = Number((price.num * before.den * 10n ** 12n) / (price.den * before.num)) / 1e12;
+    assert.ok(moved > 1 && moved - 1 < 1e-4, `moved by ${moved}`);
     assert.equal(
       stats.stats(absurd, T0 + HOUR)!.tvl,
       1_000_000_000n + (1_000_000n * price.num) / price.den,
@@ -524,7 +529,7 @@ describe("value locked", () => {
     assert.ok(s.yield.kind === "annual" && s.yield.rate > 0);
   });
 
-  it("isn't known before the configured pool is", () => {
+  it("values a pair's only pool at its own price, the other way round too", () => {
     const chain = new Chain();
     chain.create(
       REVERSED,
@@ -534,7 +539,13 @@ describe("value locked", () => {
     );
     const stats = new PoolStats(VALUATION);
     stats.add(chain.block(T0));
-    assert.equal(stats.stats(REVERSED, T0)!.tvl, undefined);
+    const { terms, held } = chain.pools.get(REVERSED)!;
+    // sNIGHT per sUSD: the sNIGHT is worth held.b / price of sUSD.
+    const own = spotPrice(terms, held);
+    assert.equal(
+      stats.stats(REVERSED, T0)!.tvl,
+      5_000_000_000n + (125_000_000_000n * own.den) / own.num,
+    );
     assert.equal(stats.stats(MAIN, T0), undefined);
   });
 });
@@ -692,7 +703,7 @@ describe("yield", () => {
 
 describe("more than one pair", () => {
   // sBTC with 8 decimals at about 60,000 sUSD: 600 base units of sUSD per base unit, from 150
-  // to 2,400. 10 sBTC and 600,000 sUSD, with sUSD as tokenA, so the reference pool is reversed.
+  // to 2,400. 10 sBTC and 600,000 sUSD, with sUSD as tokenA, so the pool is the pair's other way round.
   const BTC_RANGE = rangeBetween({ num: 1n, den: 2_400n }, { num: 1n, den: 150n });
   const withBtc = () => {
     const { chain, stats } = started();
@@ -703,7 +714,7 @@ describe("more than one pair", () => {
   const NIGHT_BTC = "06".repeat(32);
   const NIGHT_BTC_RANGE = rangeBetween({ num: 1n, den: 60_000n }, { num: 16n, den: 60_000n });
 
-  it("values sBTC at its own reference pool's price, whichever side the quote token is on", () => {
+  it("values sBTC at its pair's price, whichever side the quote token is on", () => {
     const { chain, stats } = withBtc();
     const p = chain.pools.get(BTC_POOL)!;
     const price = spotPrice(p.terms, p.held);
@@ -717,7 +728,7 @@ describe("more than one pair", () => {
     assert.ok(Math.abs(tvl / 1.2e12 - 1) < 0.001, String(tvl));
   });
 
-  it("values a pool of two non-quote tokens at their reference prices", () => {
+  it("values a pool of two non-quote tokens at their pairs' prices with the quote token", () => {
     const { chain, stats } = withBtc();
     // 1 sBTC and 1,500,000 sNIGHT, at 0.04 sUSD per sNIGHT both about 60,000 sUSD.
     chain.create(
@@ -731,7 +742,7 @@ describe("more than one pair", () => {
     assert.ok(tvl > 119_000_000_000n && tvl < 121_000_000_000n, String(tvl));
   });
 
-  it("values a fill of two non-quote tokens at the reference price of its block", () => {
+  it("values a fill of two non-quote tokens at their pairs' prices after its block", () => {
     const { chain, stats } = withBtc();
     chain.create(
       NIGHT_BTC,
@@ -756,7 +767,7 @@ describe("more than one pair", () => {
     assert.deepEqual(stats.stats(NIGHT_BTC, T0 + HOUR)!.volume, volume);
   });
 
-  it("values such a fill at the price now if there was no reference pool then", () => {
+  it("values such a fill at the price now if its pair had no price then", () => {
     const chain = new Chain();
     const stats = new PoolStats(VALUATION);
     chain.create(
@@ -781,14 +792,14 @@ describe("more than one pair", () => {
     );
   });
 
-  it("has no value for a token without a reference pool, even beside the quote token", () => {
+  it("has no value for a token the config doesn't value, even beside the quote token", () => {
     const { chain, stats } = started();
     const odd = "07".repeat(32);
     chain.create(odd, termsOf(30n, OTHER, USD), 125_000_000_000n, 5_000_000_000n);
     stats.add(chain.block(T0 + 6_000));
     assert.equal(stats.stats(odd, T0)!.tvl, undefined);
     assert.equal(stats.stats(odd, T0)!.volume, undefined);
-    // sBTC is known, but its reference pool doesn't exist yet.
+    // sBTC is valued, but its pair with sUSD has no pool yet.
     chain.create(
       NIGHT_BTC,
       termsOf(30n, NIGHT, BTC, NIGHT_BTC_RANGE),
@@ -834,7 +845,7 @@ describe("lifetime", () => {
     const paid = chain.settle(MAIN);
     stats.add(chain.block(T0 + 12_000));
     // 0.3% of 40 sUSD is 0.12 sUSD exactly. Of 1,000.000001 sNIGHT it's 3.000000003, rounded up
-    // to 3.000001, at the main pool's price after the block, as the block's own reference price.
+    // to 3.000001, at the pair's price after the block, the main pool's as it's the only one.
     const main = chain.pools.get(MAIN)!;
     const price = spotPrice(main.terms, main.held);
     const fees = 120_000n + (3_000_001n * price.num) / price.den;
@@ -936,7 +947,7 @@ describe("lifetime", () => {
     assert.equal(both.sinceCreation, false);
   });
 
-  it("values a fill without a reference price then at the price now, as the day's volume does", () => {
+  it("values a fill without a pair's price then at the price now, as the day's volume does", () => {
     const NIGHT_BTC = "06".repeat(32);
     const chain = new Chain();
     const stats = new PoolStats(VALUATION);
@@ -963,7 +974,7 @@ describe("lifetime", () => {
 });
 
 describe("value locked over time", () => {
-  it("adds a pool created midway from its creation, and follows its reference price", () => {
+  it("adds a pool created midway from its creation, and follows its pair's price", () => {
     const { chain, stats } = started();
     const truth: { t: number; value: bigint }[] = [];
     const record = (t: number) => {
@@ -981,7 +992,7 @@ describe("value locked over time", () => {
       125_000_000_000n,
     );
     record(T0 + HOUR);
-    // A trade in the main pool alone moves both, as it prices the reversed pool's sNIGHT.
+    // A trade in the main pool alone moves both, as it moves the pair's price of sNIGHT.
     chain.order(MAIN, false, 100n * USD_40);
     record(T0 + 2 * HOUR);
     const before = stats.stats(REVERSED, T0)!.tvl!;
@@ -1049,6 +1060,150 @@ describe("value locked over time", () => {
   });
 });
 
+describe("a pair's price", () => {
+  const [night, usd] = [toHex(NIGHT), toHex(USD)];
+  // The pair's price as pairPrice works it out from the pools as the chain has them now.
+  const combined = (chain: Chain) =>
+    pairPrice(
+      [...chain.pools.values()].map((p) => ({
+        tokenA: toHex(p.terms.tokenA),
+        tokenB: toHex(p.terms.tokenB),
+        terms: p.terms,
+        reserves: p.held,
+      })),
+      night,
+      usd,
+    )!;
+  const withReversed = () => {
+    const { chain, stats } = started();
+    // 1,000 sUSD and 20,000 sNIGHT, at 0.05 sUSD per sNIGHT: dearer than the main pool.
+    chain.create(
+      REVERSED,
+      termsOf(30n, USD, NIGHT, REVERSED_RANGE),
+      1_000_000_000n,
+      20_000_000_000n,
+    );
+    stats.add(chain.block(T0 + 6_000));
+    return { chain, stats };
+  };
+
+  it("starts at its first pool's, and moves to what all its pools make when another's created", () => {
+    const { chain, stats } = withReversed();
+    const points = stats.pairPrices(night, usd);
+    assert.equal(points.length, 2);
+    const main = chain.pools.get(MAIN)!;
+    assert.ok(samePrice(points[0]!.price, spotPrice(main.terms, main.held)));
+    assert.equal(points[0]!.t, T0);
+    assert.deepEqual(points[1], { t: T0 + 6_000, price: combined(chain) });
+    const reversed = chain.pools.get(REVERSED)!;
+    const own = [spotPrice(main.terms, main.held), spotPrice(reversed.terms, reversed.held)];
+    const n = (p: Price) => Number(p.num) / Number(p.den);
+    assert.ok(n(own[0]!) < n(points[1]!.price) && n(points[1]!.price) < 1 / n(own[1]!));
+    // The other way round, exactly its inverse.
+    assert.deepEqual(
+      stats.pairPrices(usd, night),
+      points.map((p) => ({ t: p.t, price: { num: p.price.den, den: p.price.num } })),
+    );
+    assert.deepEqual(stats.pairPriceNow(usd.toUpperCase(), night), {
+      num: points[1]!.price.den,
+      den: points[1]!.price.num,
+    });
+    assert.deepEqual(stats.pairPrices(night, toHex(OTHER)), []);
+    assert.equal(stats.pairPriceNow(night, toHex(OTHER)), undefined);
+  });
+
+  it("has a point for each block that moved it, once all its pools have moved", () => {
+    const { chain, stats } = withReversed();
+    // Both pools trade in one block, opposite ways: one point, at what the block left.
+    chain.order(MAIN, false, 10n * USD_40);
+    chain.order(REVERSED, false, 10n * NIGHT_1K);
+    chain.settle(MAIN);
+    chain.settle(REVERSED);
+    stats.add(chain.block(T0 + 12_000));
+    assert.equal(stats.pairPrices(night, usd).length, 3);
+    assert.deepEqual(stats.pairPrices(night, usd).at(-1), {
+      t: T0 + 12_000,
+      price: combined(chain),
+    });
+    // A block that only queues, or trades another pair, doesn't.
+    chain.order(MAIN, true, NIGHT_1K);
+    stats.add(chain.block(T0 + 18_000));
+    const odd = "04".repeat(32);
+    chain.create(odd, termsOf(30n, NIGHT, OTHER), 125_000_000_000n, 5_000_000_000n);
+    stats.add(chain.block(T0 + 24_000));
+    assert.equal(stats.pairPrices(night, usd).length, 3);
+    assert.equal(stats.pairPrices(night, toHex(OTHER)).length, 1);
+    // A deposit moves it only as much as it moves the pools' prices.
+    chain.settle(MAIN);
+    stats.add(chain.block(T0 + 30_000));
+    assert.equal(stats.pairPrices(night, usd).length, 4);
+    const before = combined(chain);
+    chain.deposit(REVERSED, 100_000_000n, 2_000_000_000n);
+    chain.settle(REVERSED);
+    stats.add(chain.block(T0 + 36_000));
+    const after = combined(chain);
+    const points = stats.pairPrices(night, usd);
+    if (samePrice(before, after)) assert.equal(points.length, 4);
+    else assert.deepEqual(points.at(-1), { t: T0 + 36_000, price: after });
+    // What the block traded is valued at the price it left.
+    chain.order(REVERSED, true, USD_40);
+    chain.settle(REVERSED);
+    stats.add(chain.block(T0 + 42_000));
+    const moved = stats.pairPriceNow(night, usd)!;
+    assert.deepEqual(moved, combined(chain));
+    const reversed = chain.pools.get(REVERSED)!;
+    assert.equal(
+      stats.stats(REVERSED, T0 + HOUR)!.tvl,
+      reversed.held.a + (reversed.held.b * moved.num) / moved.den,
+    );
+  });
+
+  it("runs over the week, from its price at the week's start", () => {
+    const { chain, stats } = withReversed();
+    let t = T0 + 6_000;
+    for (let i = 0; i < 30; i++) {
+      chain.order(i % 2 === 0 ? MAIN : REVERSED, i % 3 === 0, i % 3 === 0 ? NIGHT_1K : USD_40);
+      chain.settle(MAIN);
+      chain.settle(REVERSED);
+      stats.add(chain.block((t += 8 * HOUR)));
+    }
+    const points = stats.pairPrices(night, usd);
+    assert.equal(points[0]!.t, t - WEEK);
+    assert.ok(points.slice(1).every((p) => p.t > t - WEEK));
+    assert.equal(points.length, 22);
+    assert.deepEqual(stats.pairList(), [{ first: night, second: usd, cutBefore: undefined }]);
+  });
+
+  it("comes back the same from a snapshot, and goes on the same", () => {
+    const { chain, stats } = withReversed();
+    chain.order(MAIN, false, USD_40);
+    chain.settle(MAIN);
+    const last = chain.block(T0 + 12_000);
+    stats.add(last);
+    const snapshot = structuredClone(stats.snapshot());
+    const restored = PoolStats.restore(VALUATION, snapshot, last);
+    assert.deepEqual(restored.snapshot(), stats.snapshot());
+    assert.deepEqual(restored.pairPriceNow(night, usd), stats.pairPriceNow(night, usd));
+    chain.order(REVERSED, false, NIGHT_1K);
+    chain.settle(REVERSED);
+    const next = chain.block(T0 + 18_000);
+    stats.add(next);
+    restored.add(next);
+    assert.deepEqual(restored.snapshot(), stats.snapshot());
+    assert.deepEqual(restored.pairPrices(usd, night), stats.pairPrices(usd, night));
+    assert.deepEqual(restored.stats(REVERSED, T0 + HOUR), stats.stats(REVERSED, T0 + HOUR));
+    // A snapshot for other pairs, or of another shape, isn't taken.
+    assert.throws(
+      () => PoolStats.restore(VALUATION, { ...snapshot, pairs: [] }, last),
+      /different pairs/,
+    );
+    const { pairs: _, ...without } = snapshot;
+    assert.throws(() => PoolStats.restore(VALUATION, without, last), /pairs/);
+    const wrong = snapshot.pairs.map((p) => ({ ...p, first: p.second, second: p.first }));
+    assert.throws(() => PoolStats.restore(VALUATION, { ...snapshot, pairs: wrong }, last));
+  });
+});
+
 describe("a history longer than a week", () => {
   it("gives the windows the same as reading from a week back", () => {
     const chain = new Chain();
@@ -1098,8 +1253,9 @@ describe("a history longer than a week", () => {
       seqs,
       [...seqs].sort((x, y) => x - y),
     );
-    assert.deepEqual(full.prices(MAIN), week.prices(MAIN));
-    assert.equal(full.prices(MAIN)[0]!.t, t - WEEK);
+    const [night, usd] = [toHex(NIGHT), toHex(USD)];
+    assert.deepEqual(full.pairPrices(night, usd), week.pairPrices(night, usd));
+    assert.equal(full.pairPrices(night, usd)[0]!.t, t - WEEK);
     assert.equal(full.replays.failed + week.replays.failed, 0);
     // Only the lifetime figures see more.
     const [life, weekLife] = [full.lifetime([MAIN])!, week.lifetime([MAIN])!];

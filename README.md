@@ -265,13 +265,31 @@ settled.
 
 `@shieldedpools/swap-sdk/history` works out the exchange's history from the chain alone: each
 pool's value locked, its volume over the last day, the yield its fees paid over the last week, and
-its lifetime figures, and each pair's trades over the week and candles. Amounts are valued in one
-quote token, each other token at the price of a pool chosen for it, never at a pool's own price.
+its lifetime figures, and each pair's price, trades over the week and candles. Amounts are valued
+in one quote token, each other token at its pair's price with the quote token.
+
+A pair has one price, combined from all its pools: `pairPrice(pools, first, second)` takes pools as
+`listPools` gives them, picks the pair's, and gives the second token per the first in base units, or
+undefined if none holds anything. It's the price at which the pools would all agree if they traded
+only among themselves, fees left out, with what they hold of the pair's first token between them
+unchanged. As anyone can create a pool, at any price and over any range, a pool counts only as far
+as trading with it could move the others. One charging more than 5% is left out, unless they all do,
+as nobody would trade it back into line. Where the others have sold out of one token, past the end
+of their ranges, a pool beyond them can set the price with little in it until someone trades with
+it, so use this price to show and to value amounts at, never to settle or lend against. Pools that
+disagree give slightly different prices depending on which token's total is kept, so it's always the
+token whose raw type is lower in hex, and the other order is exactly its inverse. It lies between
+the pools' own prices; with one pool, or pools that agree, it's exactly theirs; and where a gap in
+the pools' liquidity leaves a range of prices that would do, it's that range's geometric middle.
+`PoolStats` keeps each pair's price after every block that moved it over the week,
+`pairPrices(first, second)`, at most `PRICE_POINTS`, and the candles, the day's range and change are
+drawn from those.
 
 ```ts
 import { HistoryClient, PoolFeed, valuationOf } from "@shieldedpools/swap-sdk/history";
 
-const valuation = valuationOf({ tokens, pricePools, quote });
+// `pairs` are the pairs the app lists: tokens paired with `quote` are valued at the pair's price.
+const valuation = valuationOf({ tokens, pairs, quote });
 const feed = new PoolFeed({ indexer, exchange, valuation });
 await feed.read(); // the first read replays every block that called the exchange
 const stats = feed.stats.stats(poolId, Date.now());

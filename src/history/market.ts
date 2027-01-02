@@ -1,8 +1,9 @@
 // A pair's market as the swap page shows it: candles and trade rows, and the price's change over a
-// day. The price, and the candles' open, high, low and close, are its price pool's alone, so a
-// pool made at a silly price can't draw on the chart; volume and the trades listed are every pool
-// of the pair's, as swaps trade on all of them. Everything is in the pair's order, which may be a
-// pool's own the other way round, and from fills only: deposits and withdrawals make no trades.
+// day. The price, and the candles' open, high, low and close, are the pair's one price, combined
+// from all its pools (pairPrice.ts), after each block that moved it, so a pool made at a silly
+// price can't draw on the chart for more than what it holds; volume and the trades listed are
+// every pool of the pair's fills, as swaps trade on all of them, and deposits and withdrawals make
+// no trades. Everything is in the pair's order, which may be a pool's own the other way round.
 import type { Price } from "../math.ts";
 
 import { DAY, type PricePoint, type Trade, type TradeHistory } from "./poolStats.ts";
@@ -26,14 +27,20 @@ export type Interval = keyof typeof INTERVALS;
 /** The most candles drawn: older time is left off rather than drawn flat for ever. */
 export const MAX_CANDLES = 2_000;
 
-/** How a pool is shown: which way round, and its own tokens' decimals and quote side. */
+/** How a pool is shown: which way round, and which of its own sides is the quote token. */
 export interface Shown {
   /** Whether the pair's first token is the pool's tokenB. */
   flipped: boolean;
-  /** The pool's own tokenA's and tokenB's decimal places. */
+  /** Which of the pool's own sides is the quote token, whose amounts are the volume. */
+  quoteSide: "a" | "b";
+}
+
+/** How a pair's candles are drawn, in the pair's order. */
+export interface Drawn {
+  /** The pair's first token's and second token's decimal places. */
   decimalsA: number;
   decimalsB: number;
-  /** Which of the pool's own sides is the quote token, whose amounts are the volume. */
+  /** Which of the pair's tokens is the quote token, whose amounts are the volume: a, the first. */
   quoteSide: "a" | "b";
 }
 
@@ -47,16 +54,6 @@ export interface Candle {
   /** The quote token traded, in base units, exactly. */
   volume: bigint;
   trades: number;
-}
-
-/** A price in the pair's order, exactly: the second token per the first, in base units. */
-export const shownPrice = (price: Price, flipped: boolean): Price =>
-  flipped ? invert(price) : price;
-
-/** A pool's price as a number of whole second tokens per first, for drawing only. */
-export function drawn(price: Price, shown: Shown): number {
-  const own = priceNumber(price, shown.decimalsA, shown.decimalsB);
-  return shown.flipped ? 1 / own : own;
 }
 
 /** A trade as its pool would show it holding the pair's first token as its tokenA: exact. */
@@ -119,64 +116,57 @@ export function pairHistory(
 }
 
 /**
- * The swap page's candles: the price pool's prices, from when its trades are known, with the
- * volume of every pool of the pair, `history`. `pricePool.price` is its price now, in the pair's
- * order, which the candles are flat at if it hasn't traded. Undefined if either isn't known.
+ * The swap page's candles: the pair's price `points`, in its order, from the first, with the volume
+ * of every pool of the pair, `history`. `price` is the pair's price now, which they're flat at if
+ * there are no points. Undefined if the pair's trades or its price aren't known.
  */
 export function pairCandles(
-  stats: TradeSource,
+  points: readonly PricePoint[],
+  price: Price | undefined,
   history: TradeHistory | undefined,
-  pricePool: (PairPool & { price: Price }) | undefined,
-  options: Shown & { interval: Interval; now: number },
+  options: Drawn & { interval: Interval; now: number },
 ): Candle[] | undefined {
-  const own = pricePool && stats.tradeHistory(pricePool.id);
-  if (own === undefined || history === undefined) return undefined;
-  const trades = own.trades.map((t) => inPairOrder(t, pricePool!.flipped));
-  return candles(trades, {
+  const start = points[0]?.price ?? price;
+  if (history === undefined || start === undefined) return undefined;
+  return candles(points, {
     ...options,
-    start: own.from,
-    price: trades[0]?.before ?? pricePool!.price,
+    start: points[0]?.t ?? history.from,
+    price: start,
     volumes: history.trades,
   });
 }
 
-/** The price pool's highest and lowest price over the last day, in the pair's order, exactly. */
+/** The pair's highest and lowest price over the last day, in its order, exactly. */
 export interface DayRange {
   high: Price;
   low: Price;
-  /** When it's from: a day ago, or since the pool's trades are known if that's shorter. */
+  /** When it's from: a day ago, or since the pair's price is known if that's shorter. */
   from: number;
-  /** False if some of its trades since then couldn't be read. */
-  complete: boolean;
 }
 
 /**
- * The price pool's range over the day before `now`, from the price the day opened at, after every
- * fill, and now, `pricePool.price`. As the candles, it's from that pool alone. Undefined if the
- * pool isn't known.
+ * The pair's range over the day before `now`, from its price points, in its order: from the price
+ * the day opened at, after each block that moved it, and now, `price`. Undefined if there are no
+ * points.
  */
 export function dayRange(
-  stats: TradeSource,
-  pricePool: (PairPool & { price: Price }) | undefined,
+  points: readonly PricePoint[],
+  price: Price | undefined,
   now: number,
 ): DayRange | undefined {
-  const own = pricePool && stats.tradeHistory(pricePool.id);
-  if (own === undefined) return undefined;
-  const from = Math.max(now - DAY, own.from, own.cutBefore ?? 0);
-  let [high, low] = [pricePool!.price, pricePool!.price];
+  if (points.length === 0) return undefined;
+  const from = Math.max(now - DAY, points[0]!.t);
+  let opened = points[0]!;
+  for (const p of points) if (p.t <= from) opened = p;
+  let [high, low] = [opened.price, opened.price];
   const see = (p: Price) => {
     if (p.num * high.den > high.num * p.den) high = p;
     if (p.num * low.den < low.num * p.den) low = p;
   };
-  for (const t of own.trades) {
-    if (t.time < from) continue;
-    // What each opened at too, so the first gives the price the day began with.
-    see(shownPrice(t.before, pricePool!.flipped));
-    see(shownPrice(t.after, pricePool!.flipped));
-  }
-  return { high, low, from, complete: !own.failed.some((t) => t >= from) };
+  for (const p of points) if (p.t > from && p.t <= now) see(p.price);
+  if (price !== undefined) see(price);
+  return { high, low, from };
 }
-
 /** Trades to a page of the swap page's list. */
 export const TRADE_PAGE = 10;
 
@@ -188,37 +178,35 @@ export function tradesBack(trades: readonly Trade[], offset: number, limit: numb
 
 /**
  * Candles from `start` to `now`, every interval drawn so time runs on, oldest first: each opens at
- * the one before's close and closes at the price after its last fill, with every fill's price in
- * its high and low, those settled together in one block too. An interval without fills is flat,
- * with no volume, and the last runs to now. `price` is the pool's price before the first fill, or
- * now if there are none. At most MAX_CANDLES, the newest. Volume and the count of trades are of
- * `volumes` if given, such as every pool of the pair's, in the same order as `trades`, and
- * otherwise of `trades`.
+ * the one before's close and closes at the last of the price `points` in it, in the pair's order,
+ * with each in its high and low. A point is the price after a block that moved it, so trades
+ * settled together in one block count as one move. An interval without points is flat at the
+ * close before, and the last runs to now. `price` is where the first opens if there's no point
+ * before it. At most MAX_CANDLES, the newest. Volume and the count of trades are of `volumes`,
+ * every pool of the pair's fills in the pair's order, oldest first.
  */
 export function candles(
-  trades: readonly Trade[],
-  options: Shown & {
+  points: readonly PricePoint[],
+  options: Drawn & {
     interval: Interval;
     start: number;
     now: number;
     price: Price;
-    volumes?: readonly Trade[];
+    volumes: readonly Trade[];
   },
 ): Candle[] {
-  const volumes = options.volumes ?? trades;
+  const { volumes } = options;
+  const drawn = (p: Price) => priceNumber(p, options.decimalsA, options.decimalsB);
   const step = INTERVALS[options.interval];
   const last = Math.floor(options.now / step) * step;
   let first = Math.floor(Math.min(options.start, options.now) / step) * step;
   if ((last - first) / step + 1 > MAX_CANDLES) first = last - (MAX_CANDLES - 1) * step;
-  let close = drawn(options.price, options);
+  let close = drawn(points[0]?.price ?? options.price);
   let i = 0;
   let j = 0;
   while (j < volumes.length && volumes[j]!.time < first) j++;
-  // Fills before the first candle only set where it opens.
-  for (; i < trades.length && trades[i]!.time < first; i++)
-    close = drawn(trades[i]!.after, options);
-  if (i === 0 && trades.length > 0 && trades[0]!.time >= first)
-    close = drawn(trades[0]!.before, options);
+  // Points before the first candle only set where it opens.
+  for (; i < points.length && points[i]!.t < first; i++) close = drawn(points[i]!.price);
   const out: Candle[] = [];
   for (let time = first; time <= last; time += step) {
     const candle: Candle = {
@@ -230,9 +218,8 @@ export function candles(
       volume: 0n,
       trades: 0,
     };
-    for (; i < trades.length && trades[i]!.time < time + step; i++) {
-      const t = trades[i]!;
-      const p = drawn(t.after, options);
+    for (; i < points.length && points[i]!.t < time + step; i++) {
+      const p = drawn(points[i]!.price);
       candle.high = Math.max(candle.high, p);
       candle.low = Math.min(candle.low, p);
       candle.close = p;
@@ -303,26 +290,25 @@ export function tradeRows(
   });
 }
 
-/** The price's change over a day, or since the pool was first known if that's shorter. */
+/** The price's change over a day, or since the pair's price was first known if that's shorter. */
 export interface Change {
   /** The price now over the price then, less one. */
   change: number;
   /** When "then" is. */
   from: number;
-  /** Whether that's a whole day ago, rather than when the pool was created or first seen. */
+  /** Whether that's a whole day ago, rather than when the pair's price was first known. */
   day: boolean;
 }
 
 /**
- * The change from the price a day before `now` to `price`, from the pool's price points, which
- * start with its price when it was first known: both in the pool's own order, and the change in
- * the pair's, `flipped` or not. Undefined if there are no points.
+ * The change from the price a day before `now` to `price`, from the pair's price points, which
+ * start with its price when it was first known, both in the pair's order. Undefined if there are
+ * no points.
  */
 export function dayChange(
   points: readonly PricePoint[],
   price: Price,
   now: number,
-  flipped: boolean,
 ): Change | undefined {
   if (points.length === 0) return undefined;
   const since = now - DAY;
@@ -330,7 +316,7 @@ export function dayChange(
   const day = then.t <= since;
   for (const p of points) if (p.t <= since) then = p;
   // now / then - 1, worked out in bigints so 60,000 and 0.04 are as exact as each other.
-  const [now_, then_] = flipped ? [invert(price), invert(then.price)] : [price, then.price];
+  const [now_, then_] = [price, then.price];
   const num = now_.num * then_.den;
   const den = now_.den * then_.num;
   if (den === 0n) return undefined;

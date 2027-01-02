@@ -1,5 +1,5 @@
 // Reads the exchange's history from the indexer once, block by block, into PoolStats, which both
-// the pools' stats and their price charts read. It starts at the exchange's deployment, or if told
+// the pools' stats and the pairs' price charts read. It starts at the exchange's deployment, or if told
 // to read less, at the state just before the time asked for. The indexer can find a height by its
 // time only through block timestamps, so that's searched for then, and the state then is the one
 // after the exchange's last call before it. Calls are listed as indexer.ts's contractCalls lists
@@ -300,7 +300,7 @@ async function blockAt(
 export interface FeedOptions {
   indexer: Indexer;
   exchange: string;
-  /** How amounts are valued: the quote token, and a reference pool for each other one. */
+  /** How amounts are valued: the quote token, and the other tokens valued through their pairs. */
   valuation: Valuation;
   /** How far back to read, in milliseconds: HISTORY unless shorter, such as for a test. */
   history?: number;

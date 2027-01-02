@@ -20,6 +20,10 @@
 // that product, as a part of what the pool's reserves are worth at the price then, is what its fee
 // paid, whatever the price did. Deposits and withdrawals are skipped, so they add nothing.
 //
+// Each pair of tokens has one price, combined from all its pools (pairPrice.ts), and amounts are
+// valued at it: the pair's price after each block that moved it is kept for the week, worked out
+// once every pool has moved in the block, and only for the pairs whose pools moved.
+//
 // Lifetime figures, and each pool's value locked over time, run over everything read, which is
 // the exchange's whole history unless the feed is told to read less. The windows above stay as
 // they are however much is read.
@@ -30,6 +34,7 @@ import type { Order } from "../contract.ts";
 import { checkedRest, type Published, type PublishedRest } from "../published.ts";
 import { fromHex, toHex } from "../hex.ts";
 import { checkShape, type Shape } from "./shape.ts";
+import { combinedPrice } from "./pairPrice.ts";
 import { sellsA } from "../settle.ts";
 import {
   isqrt,
@@ -48,10 +53,10 @@ export const HOUR = 3_600_000;
 export const DAY = 24 * HOUR;
 export const WEEK = 7 * DAY;
 export const YEAR = 365 * DAY;
-/** The most price points kept for each pool's chart. */
-export const PRICE_POINTS = 500;
 /** The most trades kept for each pool, over the week read. */
 export const TRADE_CAP = 5_000;
+/** The most price points kept for each pair, over the week read: as many as a pool's trades. */
+export const PRICE_POINTS = TRADE_CAP;
 /**
  * Each pool's value locked over time keeps the last value in each bucket of time, starting at
  * this, and doubles the bucket whenever it has more than TVL_POINTS, so a long history stays small.
@@ -156,27 +161,28 @@ export type PoolYield =
     };
 
 /**
- * How amounts are valued: in base units of one quote token, with every other token the app knows
- * at the price of a pool chosen for it. Never at a pool's own price, as anyone can create a pool
- * at any price. Base units throughout, so decimals don't enter into it.
+ * How amounts are valued: in base units of one quote token, with each other token the app values
+ * at its pair's price with the quote token, combined from all the pair's pools. Never at one
+ * pool's own price, as anyone can create a pool at any price. Base units throughout, so decimals
+ * don't enter into it.
  */
 export interface Valuation {
   /** The quote token's raw type, in hex. */
   quote: string;
-  /** For each other known token, by raw type, the pool that prices it in the quote token. */
-  references: ReadonlyMap<string, string>;
+  /** The other tokens valued, by raw type, each through its pair with the quote token. */
+  tokens: ReadonlySet<string>;
 }
 
 export interface PoolStatsResult {
   /**
-   * What the pool holds, in base units of the quote token, each side at its reference pool's
-   * price. Undefined for a pool with a token that has no reference pool.
+   * What the pool holds, in base units of the quote token, each side at its pair's price with the
+   * quote token. Undefined for a pool with a token that isn't valued, or whose pair has no price.
    */
   tvl: bigint | undefined;
   /**
    * What every order filled in the last day traded, in base units of the quote token: the quote
-   * token paid in or out, or for a pool without it, the input at its reference price then.
-   * Undefined for a pool with a token that has no reference pool.
+   * token paid in or out, or for a pool without it, the input at its pair's price then. Undefined
+   * for a pool with a token that isn't valued.
    */
   volume: { amount: bigint; complete: boolean } | undefined;
   yield: PoolYield;
@@ -275,7 +281,7 @@ interface Tracked {
   marks: { time: number; total: number }[];
   /**
    * What each filled order moved of tokenA and tokenB, and for a pool without the quote token, its
-   * input's value at the block's reference price, if there was one then.
+   * input's value at its pair's price after the block, if it had one then.
    */
   fills: {
     time: number;
@@ -301,16 +307,32 @@ interface Tracked {
     /** Blocks whose replay didn't match, ever. */
     failed: number;
     /**
-     * What of a fill couldn't be valued in its block, as there was no reference price then: its
+     * What of a fill couldn't be valued in its block, as its pair had no price then: its
      * input, for a pool without the quote token, and its fee, if not in the quote token. Valued
      * at the price now, as the day's volume does.
      */
     unpriced: { forward: boolean; amount: bigint; fee: bigint }[];
   };
-  prices: PricePoint[];
   /** Every fill over the week, at most TRADE_CAP of them. */
   trades: Trade[];
   cutBefore: number | undefined;
+}
+
+/** A pair's price over the week, in the order of its tokens' raw types, the lower first. */
+interface PairTracked {
+  first: string;
+  second: string;
+  /**
+   * Its price after each block that moved it, from its price at the week's start, or when it was
+   * first known, at most PRICE_POINTS.
+   */
+  points: PricePoint[];
+  /** The time of the newest point dropped to keep at most PRICE_POINTS, while that matters. */
+  cutBefore: number | undefined;
+  /** Its pools, each flipped if its tokenA is the pair's second. Worked out, not kept. */
+  pools: { id: string; flipped: boolean }[];
+  /** Its price after the last block, undefined while no pool of it holds anything. Worked out. */
+  now: Price | undefined;
 }
 
 type Step = {
@@ -325,6 +347,8 @@ type Step = {
 };
 
 const same = (x: Reserves, y: Reserves) => x.a === y.a && x.b === y.b && x.shares === y.shares;
+const samePrice = (x: Price, y: Price) => x.num * y.den === y.num * x.den;
+const inverted = (p: Price): Price => ({ num: p.den, den: p.num });
 const ONE = 1n << 64n;
 
 /**
@@ -355,8 +379,10 @@ export function feeGrowth(t: Terms, before: Reserves, after: Reserves): number {
  */
 export class PoolStats {
   private readonly quote: string;
-  private readonly references: ReadonlyMap<string, string>;
+  private readonly tokens: ReadonlySet<string>;
   private readonly pools = new Map<string, Tracked>();
+  // Every pair of tokens with a pool, by pairKey.
+  private readonly pairs = new Map<string, PairTracked>();
   // The entries that may still be queued or resting, in any pool, by id. One that settles stays
   // until a sweep finds it nowhere, as an identical copy, which anyone can place, may still be
   // queued under the same id.
@@ -382,9 +408,7 @@ export class PoolStats {
 
   constructor(valuation: Valuation) {
     this.quote = valuation.quote.toLowerCase();
-    this.references = new Map(
-      [...valuation.references].map(([token, pool]) => [token.toLowerCase(), pool.toLowerCase()]),
-    );
+    this.tokens = new Set([...valuation.tokens].map((t) => t.toLowerCase()));
   }
 
   /**
@@ -398,7 +422,11 @@ export class PoolStats {
     this.knownFrom = block.height + 1;
     this.take(block.joined);
     this.resting = block.resting;
-    for (const [id, state] of block.pools) this.pools.set(id, this.track(state, block.time));
+    for (const [id, state] of block.pools) {
+      this.pools.set(id, this.track(state, block.time));
+      this.join(id, state.terms);
+    }
+    for (const pair of this.pairs.values()) this.reprice(pair, block.pools, block.time);
     for (const tracked of this.pools.values()) this.sample(tracked, block.time);
     this.height = block.height;
     this.time = block.time;
@@ -444,6 +472,15 @@ export class PoolStats {
     this.knownFrom ??= block.height;
     this.take(block.joined);
     this.resting = block.resting;
+    // Each pair's price once all its pools have moved, first, so that what the block traded is
+    // valued at the prices it left.
+    const moved = new Set<PairTracked>();
+    for (const [id, after] of block.pools) {
+      const before = this.pools.get(id)?.state;
+      if (before === undefined) moved.add(this.join(id, after.terms));
+      else if (!same(before.held, after.held)) moved.add(this.pairOf(after.terms));
+    }
+    for (const pair of moved) this.reprice(pair, block.pools, block.time);
     for (const [id, after] of block.pools) {
       const tracked = this.pools.get(id);
       if (tracked === undefined) {
@@ -459,7 +496,7 @@ export class PoolStats {
         this.step(id, tracked, after, block);
       }
     }
-    // After every pool has moved, as one pool's value moves with its reference pool's price.
+    // After every pool has moved, as a pool's value moves with its pairs' prices.
     for (const tracked of this.pools.values()) this.sample(tracked, block.time);
     this.height = block.height;
     this.time = block.time;
@@ -484,11 +521,38 @@ export class PoolStats {
   }
 
   /**
-   * A pool's price after each block that moved it over the last week, from its price at the
-   * week's start, oldest first, at most PRICE_POINTS.
+   * A pair's price, combined from all its pools, after each block that moved it over the last
+   * week, from its price at the week's start or when it was first known, oldest first, at most
+   * PRICE_POINTS: the second token per the first, in base units. None for a pair without pools.
    */
-  prices(pool: string): readonly PricePoint[] {
-    return this.pools.get(pool.toLowerCase())?.prices ?? [];
+  pairPrices(first: string, second: string): readonly PricePoint[] {
+    const pair = this.pairs.get(pairKey(first, second));
+    if (pair === undefined) return [];
+    if (pair.first === first.toLowerCase()) return pair.points;
+    return pair.points.map((p) => ({ t: p.t, price: inverted(p.price) }));
+  }
+
+  /**
+   * A pair's price after the last block, as pairPrices has it, or undefined if no pool of the pair
+   * holds anything.
+   */
+  pairPriceNow(first: string, second: string): Price | undefined {
+    const pair = this.pairs.get(pairKey(first, second));
+    if (pair?.now === undefined) return undefined;
+    return pair.first === first.toLowerCase() ? pair.now : inverted(pair.now);
+  }
+
+  /**
+   * Every pair of tokens with a pool, each in the order of its raw types, the lower first, and the
+   * time of the newest of its price points dropped to keep at most PRICE_POINTS, if that still
+   * matters: its price from then until its first point isn't known.
+   */
+  pairList(): { first: string; second: string; cutBefore: number | undefined }[] {
+    return [...this.pairs.values()].map(({ first, second, cutBefore }) => ({
+      first,
+      second,
+      cutBefore,
+    }));
   }
 
   /** A pool's trades over the week read, or undefined if it isn't known. */
@@ -570,7 +634,7 @@ export class PoolStats {
       volume += t.life.volume;
       trades += t.life.trades;
       for (const u of t.life.unpriced) {
-        // Without a reference price then, the one now, as the day's volume does.
+        // Without a pair's price then, the one now, as the day's volume does.
         const input = toHex(u.forward ? terms.tokenA : terms.tokenB);
         const now = (amount: bigint) => (amount === 0n ? 0n : this.value(input, amount));
         const [value, fee] = [now(u.amount), now(u.fee)];
@@ -655,6 +719,12 @@ export class PoolStats {
   snapshot(): StatsSnapshot {
     return {
       pools: [...this.pools].map(([id, { state: _, ...tracked }]) => ({ id, tracked })),
+      pairs: [...this.pairs.values()].map(({ first, second, points, cutBefore }) => ({
+        first,
+        second,
+        points,
+        cutBefore,
+      })),
       book: [...this.book.values()],
       sweepAt: this.sweepAt,
       started: this.started,
@@ -687,6 +757,16 @@ export class PoolStats {
       const state = ledger.pools.get(id);
       if (state === undefined) throw new Error(`The ledger has no pool ${id}`);
       stats.pools.set(id, { ...tracked, state });
+      stats.join(id, state.terms);
+    }
+    if (s.pairs.length !== stats.pairs.size)
+      throw new Error("The stats and the ledger hold different pairs");
+    for (const { first, second, points, cutBefore } of s.pairs) {
+      const pair = stats.pairs.get(pairKey(first, second));
+      if (pair === undefined || pair.first !== first)
+        throw new Error(`The ledger has no pool of ${first} and ${second}`);
+      Object.assign(pair, { points, cutBefore });
+      pair.now = stats.priceOf(pair, ledger.pools);
     }
     for (const entry of s.book) stats.book.set(entry.id, entry);
     stats.resting = ledger.resting;
@@ -715,22 +795,53 @@ export class PoolStats {
       gaps: [],
       tvl: { bucket: TVL_BUCKET, points: [] },
       life: { volume: 0n, fees: 0n, trades: 0, failed: 0, unpriced: [] },
-      prices: [{ t: since, price: spotPrice(state.terms, state.held) }],
       trades: [],
       cutBefore: undefined,
     };
   }
 
+  // The pair of a pool's tokens, made if it's the first pool of them.
+  private pairOf(terms: Terms): PairTracked {
+    const [a, b] = [toHex(terms.tokenA), toHex(terms.tokenB)];
+    const key = pairKey(a, b);
+    let pair = this.pairs.get(key);
+    if (pair === undefined) {
+      const [first, second] = a < b ? [a, b] : [b, a];
+      pair = { first, second, points: [], cutBefore: undefined, pools: [], now: undefined };
+      this.pairs.set(key, pair);
+    }
+    return pair;
+  }
+
+  // Adds a pool to its pair's.
+  private join(id: string, terms: Terms): PairTracked {
+    const pair = this.pairOf(terms);
+    pair.pools.push({ id, flipped: toHex(terms.tokenA) !== pair.first });
+    return pair;
+  }
+
+  private priceOf(pair: PairTracked, pools: ReadonlyMap<string, PoolState>): Price | undefined {
+    return combinedPrice(
+      pair.pools.map(({ id, flipped }) => {
+        const { terms, held } = pools.get(id)!;
+        return { terms, reserves: held, flipped };
+      }),
+    );
+  }
+
+  // Works out a pair's price as `pools` leave it, with a point at `time` if it moved.
+  private reprice(pair: PairTracked, pools: ReadonlyMap<string, PoolState>, time: number) {
+    const price = this.priceOf(pair, pools);
+    pair.now = price;
+    const last = pair.points.at(-1);
+    if (price === undefined || (last !== undefined && samePrice(last.price, price))) return;
+    pair.points.push({ t: time, price });
+    if (pair.points.length > PRICE_POINTS) pair.cutBefore = pair.points.shift()!.t;
+  }
+
   private step(id: string, tracked: Tracked, after: PoolState, block: ChainBlock) {
     const before = tracked.state;
     tracked.state = after;
-    if (!same(before.held, after.held)) {
-      tracked.prices.push({
-        t: block.time,
-        price: spotPrice(after.terms, after.held),
-      });
-      if (tracked.prices.length > PRICE_POINTS) tracked.prices.shift();
-    }
     if (after.next === before.next) {
       // Only a settlement moves the reserves, and every settlement takes a turn.
       if (!same(before.held, after.held)) this.fail(tracked, before, after, block);
@@ -747,15 +858,15 @@ export class PoolStats {
         const input = toHex(forward ? after.terms.tokenA : after.terms.tokenB);
         // What the contract keeps of the input, rounded up as it does.
         const fee = (part * after.terms.feeBps + BPS - 1n) / BPS;
-        const then = (pool: string) => block.pools.get(pool);
+        // Valued at the prices after the block, which the pairs have already.
         const fill = {
           time: block.time,
           a: forward ? part : s.out,
           b: forward ? s.out : part,
           forward,
-          value: this.value(input, part, then),
+          value: this.value(input, part),
           fee,
-          feeValue: this.value(input, fee, then),
+          feeValue: this.value(input, fee),
         };
         tracked.fills.push(fill);
         this.live(tracked, fill);
@@ -919,17 +1030,20 @@ export class PoolStats {
       if (t.cutBefore !== undefined && t.cutBefore <= now - WEEK) t.cutBefore = undefined;
       dropWhile(t.failed, (f) => f <= now - WEEK);
       dropWhile(t.gaps, (g) => g <= now - WEEK);
-      // The price chart runs over the week too, from the price at its start.
-      dropWhile(
-        t.prices,
-        (_, i) => t.prices[i + 1] !== undefined && t.prices[i + 1]!.t <= now - WEEK,
-      );
-      if (t.prices[0]!.t < now - WEEK) t.prices[0] = { t: now - WEEK, price: t.prices[0]!.price };
       // The last mark before the window is where it starts from.
       dropWhile(
         t.marks,
         (_, i) => t.marks[i + 1] !== undefined && t.marks[i + 1]!.time <= now - WEEK,
       );
+    }
+    for (const pair of this.pairs.values()) {
+      // A pair's prices run over the week too, from the price at its start.
+      const { points } = pair;
+      if (points.length === 0) continue;
+      dropWhile(points, (_, i) => points[i + 1] !== undefined && points[i + 1]!.t <= now - WEEK);
+      if (points[0]!.t < now - WEEK) points[0] = { t: now - WEEK, price: points[0]!.price };
+      // Once the week starts at its first point, nothing before it is missing.
+      if (points[0]!.t <= now - WEEK) pair.cutBefore = undefined;
     }
     if (this.book.size > this.sweepAt) {
       // Entries settled, or refunded while resting, are swept now and then: those queued nowhere
@@ -941,28 +1055,23 @@ export class PoolStats {
     }
   }
 
-  /** `amount` of `token` in base units of the quote token, at its reference pool's price. */
-  private value(
-    token: string,
-    amount: bigint,
-    poolAt: (pool: string) => PoolState | undefined = (pool) => this.pools.get(pool)?.state,
-  ): bigint | undefined {
+  /** `amount` of `token` in base units of the quote token, at its pair's price with it now. */
+  private value(token: string, amount: bigint): bigint | undefined {
     if (token === this.quote) return amount;
-    const reference = this.references.get(token);
-    const pool = reference === undefined ? undefined : poolAt(reference);
-    if (pool === undefined) return undefined;
-    const price = spotPrice(pool.terms, pool.held);
-    const [a, b] = [toHex(pool.terms.tokenA), toHex(pool.terms.tokenB)];
-    // Its price is tokenB per tokenA, and the quote token may be either.
-    if (a === token && b === this.quote) return (amount * price.num) / price.den;
-    if (a === this.quote && b === token && price.num > 0n) return (amount * price.den) / price.num;
-    return undefined;
+    if (!this.tokens.has(token)) return undefined;
+    const pair = this.pairs.get(pairKey(token, this.quote));
+    const price = pair?.now;
+    if (price === undefined || price.num <= 0n || price.den <= 0n) return undefined;
+    // Its price is the second token per the first, and the quote token may be either.
+    return pair!.first === token
+      ? (amount * price.num) / price.den
+      : (amount * price.den) / price.num;
   }
 
   // Whether the app can value both of a pool's tokens, and if so which side is the quote token.
   private known(terms: Terms): { quoteSide: "a" | "b" | undefined } | undefined {
     const [a, b] = [toHex(terms.tokenA), toHex(terms.tokenB)];
-    const knows = (t: string) => t === this.quote || this.references.has(t);
+    const knows = (t: string) => t === this.quote || this.tokens.has(t);
     if (!knows(a) || !knows(b)) return undefined;
     return {
       quoteSide: a === this.quote ? "a" : b === this.quote ? "b" : undefined,
@@ -987,7 +1096,7 @@ export class PoolStats {
         amount += f[known.quoteSide];
         continue;
       }
-      // Without a reference price then, the one now.
+      // Without a pair's price then, the one now.
       const input = toHex(f.forward ? terms.tokenA : terms.tokenB);
       const value = f.value ?? this.value(input, f.forward ? f.a : f.b);
       if (value === undefined) return undefined;
@@ -1005,11 +1114,12 @@ export class PoolStats {
  * worked out otherwise from the same blocks, so that a file saved before is read again from the
  * chain rather than taken for what these stats would have. The shapes are pinned by a test.
  */
-export const SNAPSHOT_VERSION = 3;
+export const SNAPSHOT_VERSION = 4;
 
 /** PoolStats' state as plain data: see PoolStats.snapshot. */
 export interface StatsSnapshot {
   pools: { id: string; tracked: Omit<Tracked, "state"> }[];
+  pairs: Omit<PairTracked, "pools" | "now">[];
   book: Entry[];
   sweepAt: number;
   started: boolean;
@@ -1062,7 +1172,6 @@ const TRACKED_SHAPE: Shape = {
         },
       },
     },
-    prices: { list: { fields: { t: "number", price: PRICE_SHAPE } } },
     trades: {
       list: {
         fields: {
@@ -1133,6 +1242,16 @@ const ENTRY_SHAPE: Shape = {
 export const STATS_SHAPE: Shape = {
   fields: {
     pools: { list: { fields: { id: "string", tracked: TRACKED_SHAPE } } },
+    pairs: {
+      list: {
+        fields: {
+          first: "string",
+          second: "string",
+          points: { list: { fields: { t: "number", price: PRICE_SHAPE } } },
+          cutBefore: { optional: "number" },
+        },
+      },
+    },
     book: { list: ENTRY_SHAPE },
     sweepAt: "number",
     started: "boolean",

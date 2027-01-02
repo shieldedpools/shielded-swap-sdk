@@ -5,7 +5,8 @@
 //
 // Candles and value locked over time are long and change mostly at their newest end, so a page that
 // has them already asks for what may have changed since, and keeps the rest.
-import type { Price } from "../math.ts";
+import { toHex } from "../hex.ts";
+import type { Price, Terms } from "../math.ts";
 
 import type { Candle, DayRange, PairPool, TradeSource } from "./market.ts";
 import {
@@ -46,7 +47,6 @@ export const readDayRange = (w: WireDayRange): DayRange => ({
   high: readPrice(w.high),
   low: readPrice(w.low),
   from: w.from,
-  complete: w.complete,
 });
 
 export interface WirePoint {
@@ -55,7 +55,7 @@ export interface WirePoint {
 }
 
 /**
- * Of a pool's price points, only those dayChange reads at `now`: the first, and the last a day or
+ * Of a pair's price points, only those dayChange reads at `now`: the first, and the last a day or
  * more before `now`. It gives the same change from them as from all of them.
  */
 export function dayPrices(points: readonly PricePoint[], now: number): PricePoint[] {
@@ -67,6 +67,9 @@ export function dayPrices(points: readonly PricePoint[], now: number): PricePoin
 
 export interface WireStats {
   pool: string;
+  /** The pool's tokens, by raw type in lower-case hex, in its own order. */
+  tokenA: string;
+  tokenB: string;
   tvl: Amount | null;
   volume: { amount: Amount; complete: boolean } | null;
   yield: {
@@ -76,18 +79,19 @@ export interface WireStats {
     window: number | null;
     complete: boolean | null;
   };
-  /** dayPrices of the pool's price points. */
-  dayPrices: WirePoint[];
 }
 
+/** A pool's figures for sending, with its tokens from its terms. */
 export function wireStats(
   pool: string,
+  terms: Pick<Terms, "tokenA" | "tokenB">,
   s: PoolStatsResult,
-  prices: readonly PricePoint[],
 ): WireStats {
   const y = s.yield;
   return {
     pool,
+    tokenA: toHex(terms.tokenA),
+    tokenB: toHex(terms.tokenB),
     tvl: s.tvl?.toString() ?? null,
     volume:
       s.volume === undefined
@@ -103,27 +107,48 @@ export function wireStats(
             window: y.window,
             complete: y.complete,
           },
-    dayPrices: prices.map((p) => ({ t: p.t, price: wirePrice(p.price) })),
   };
 }
 
-export function readStats(w: WireStats): { stats: PoolStatsResult; prices: PricePoint[] } {
+export function readStats(w: WireStats): PoolStatsResult {
   const y = w.yield;
   return {
-    stats: {
-      tvl: w.tvl === null ? undefined : BigInt(w.tvl),
-      volume:
-        w.volume === null
-          ? undefined
-          : { amount: BigInt(w.volume.amount), complete: w.volume.complete },
-      yield:
-        y.kind === "too new"
-          ? { kind: "too new", history: y.history! }
-          : { kind: "annual", rate: readReal(y.rate!), window: y.window!, complete: y.complete! },
-    },
-    prices: w.dayPrices.map((p) => ({ t: p.t, price: readPrice(p.price) })),
+    tvl: w.tvl === null ? undefined : BigInt(w.tvl),
+    volume:
+      w.volume === null
+        ? undefined
+        : { amount: BigInt(w.volume.amount), complete: w.volume.complete },
+    yield:
+      y.kind === "too new"
+        ? { kind: "too new", history: y.history! }
+        : { kind: "annual", rate: readReal(y.rate!), window: y.window!, complete: y.complete! },
   };
 }
+
+/** A pair's price points as sent, in its order, the first and second tokens by raw type. */
+export interface WirePair {
+  first: string;
+  second: string;
+  /** dayPrices of the pair's price points. */
+  dayPrices: WirePoint[];
+}
+
+/** A pair's price points, as PoolStats' pairPrices gives them in the order asked, for sending. */
+export const wirePair = (
+  first: string,
+  second: string,
+  points: readonly PricePoint[],
+): WirePair => ({
+  first,
+  second,
+  dayPrices: points.map((p) => ({ t: p.t, price: wirePrice(p.price) })),
+});
+
+export const readPair = (w: WirePair): { first: string; second: string; points: PricePoint[] } => ({
+  first: w.first,
+  second: w.second,
+  points: w.dayPrices.map((p) => ({ t: p.t, price: readPrice(p.price) })),
+});
 
 export interface WireTrade {
   time: number;
@@ -228,8 +253,8 @@ export interface CandleSlice {
   /** Where the first candle opens. */
   open: Real;
   /**
-   * The last candle that trades leaving the week can change: up to the price pool's first trade
-   * in it, or a pool's oldest trade if more than its cap of trades are kept.
+   * The last candle that points or trades leaving the week can change: up to the pair's first
+   * price point after its first, or a pool's oldest trade if more than its cap were made.
    */
   head: number;
   /** Undefined if every candle is sent. */
@@ -238,20 +263,20 @@ export interface CandleSlice {
 }
 
 /**
- * The time of the last candle that may change other than at the newest end, as trades leave the
- * week or a pool's cap: the price pool's first trade from `first` on sets every candle's price up
- * to it, and a pool past its cap drops its oldest trades, wherever they are, from the volume. A
- * trade older than the week is before or in the first candle.
+ * The time of the last candle that may change other than at the newest end, as the pair's price
+ * points leave the week or its cap and trades leave a pool's: the pair's first point is its price
+ * at the week's start, which changes as the next leaves the week, and sets every candle's price up
+ * to the next point from `first` on; and a pool past its cap drops its oldest trades, wherever
+ * they are, from the volume. A point or trade older than the week is before or in the first candle.
  */
 export function candleHead(
   stats: TradeSource,
   pools: readonly PairPool[],
-  pricePool: string,
+  points: readonly PricePoint[],
   candles: readonly Candle[],
 ): number {
   const [first, last] = [candles[0]!.time, candles.at(-1)!.time];
-  const own = stats.tradeHistory(pricePool)?.trades ?? [];
-  let head = own.find((t) => t.time >= first)?.time ?? last;
+  let head = points.find((p, i) => i > 0 && p.t >= first)?.t ?? last;
   for (const p of pools) {
     const h = stats.tradeHistory(p.id);
     if (h?.cutBefore !== undefined && h.trades.length > 0) head = Math.max(head, h.trades[0]!.time);
