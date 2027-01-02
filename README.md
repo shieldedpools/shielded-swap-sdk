@@ -39,6 +39,41 @@ no step for it.
 Amounts are `bigint`s in base units. Tokens are raw unshielded token types, 64 hex characters; a
 pool's `colours` are what the wallet shows for its wrapped tokens and its shares.
 
+## Loading less
+
+The SDK's root needs the ledger's WebAssembly, 4.7 MB as served, which a page only needs to send.
+Two more entries let a page show and quote everything before it has it:
+
+- `@shieldedpools/swap-sdk/light` has no WebAssembly at all: the quotes and `bestRoute`, `isqrt`,
+  `liquidityOf`, `rangeBetween`, `spotPrice`, `RANGE_UNIT`, `MAX_U64`, `LOCKED_SHARES`,
+  `MAX_ORDERS`, `SwapError`, and all of the history's figures, markets and client (see
+  [History](#history)), with the types of everything else, such as `PoolInfo`, `Ticket` and
+  `Route`. `FeedSource` is in it too: it loads what reading the chain needs only if it falls back
+  to reading the chain. `ServedFigures`' `pairPools(first, second)` names a pair's pools from the
+  history service's figures alone, so a page can total their volume and liquidity before it has
+  read the pools.
+- `@shieldedpools/swap-sdk/read` needs only the contract's runtime, 0.4 MB as served, never the
+  ledger: `openReader(providers, exchange, { wrapper })` makes every check `openExchange` makes,
+  this release's exchange by its verifier keys, and it and its wrapper immutable, and gives the
+  pools as `listPools` does, from the same read of the exchange's state. `readPools(providers,
+  reader)` reads them again in one request, as `refreshPools` does. A reader can't send: every
+  write takes the exchange's address and opens it itself.
+
+`wrapper`, which `openExchange` takes too, is a hint: that state is asked for beside the
+exchange's, but the wrapper checked and used is always the one the exchange's own state names, and
+a hint that isn't it is ignored. Each entry's objects are the root's and `/history`'s, so
+`instanceof SwapError` holds whichever it came from. A unit test walks each entry's imports,
+into the packages they use, and fails if `/light` reaches any WebAssembly or `/read` the ledger.
+
+```ts
+import { bestRoute } from "@shieldedpools/swap-sdk/light";
+
+const { openReader, readPools } = await import("@shieldedpools/swap-sdk/read");
+const { exchange, pools } = await openReader({ indexer }, address);
+const route = bestRoute(pools, tokenIn, tokenOut, amountIn, { slippageBps: 50n });
+const { placeOrders } = await import("@shieldedpools/swap-sdk"); // once the user sends
+```
+
 ## Pools and quotes
 
 ```ts

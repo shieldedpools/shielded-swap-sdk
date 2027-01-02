@@ -4,52 +4,17 @@ import * as L from "@midnightntwrk/ledger-v9";
 import { toRuntimeState } from "./assemble.ts";
 import { type Exchange, openExchange, type Providers, readState } from "./connector.ts";
 import { readLedger, type ExchangeLedger } from "./contract.ts";
-import { fromHex, isHex32, toHex } from "./hex.ts";
-import { type Price, type Reserves, spotPrice, type Terms } from "./math.ts";
+import { fromHex, isHex32 } from "./hex.ts";
+import { type PoolInfo, poolInfoWith, poolsWith } from "./poolInfo.ts";
 
-/** A pool as it stands. Tokens are raw unshielded types, and colours what a wallet shows. */
-export interface PoolInfo {
-  id: string;
-  exchange: string;
-  terms: Terms;
-  tokenA: string;
-  tokenB: string;
-  reserves: Reserves;
-  /** The price now, in base units of tokenB per base unit of tokenA. */
-  price: Price;
-  /** Entries waiting in the queue, and the number of the next to settle. */
-  queueLength: number;
-  next: bigint;
-  /** The colours of the wrapped coins traded, and of the pool's share coins. */
-  colours: { a: string; b: string; shares: string };
-}
+export type { PoolInfo } from "./poolInfo.ts";
 
-export function poolInfo(
+export const poolInfo = (
   ledger: ExchangeLedger,
   exchange: string,
   wrapper: string,
   id: Uint8Array,
-): PoolInfo {
-  const terms = ledger.pools.lookup(id);
-  const market = ledger.markets.lookup(id);
-  const reserves = { a: market.reserveA, b: market.reserveB, shares: market.shares };
-  return {
-    id: toHex(id),
-    exchange,
-    terms,
-    tokenA: toHex(terms.tokenA),
-    tokenB: toHex(terms.tokenB),
-    reserves,
-    price: spotPrice(terms, reserves),
-    queueLength: Number(ledger.queues.lookup(id).size()),
-    next: market.next,
-    colours: {
-      a: L.rawTokenType(terms.tokenA, wrapper),
-      b: L.rawTokenType(terms.tokenB, wrapper),
-      shares: L.rawTokenType(id, exchange),
-    },
-  };
-}
+): PoolInfo => poolInfoWith(L.rawTokenType, ledger, exchange, wrapper, id);
 
 /** Every pool on the exchange at `contractAddress`. */
 export async function listPools(
@@ -73,10 +38,9 @@ export async function refreshPools(
 
 function poolsIn(
   state: L.ContractState,
-  { address, wrapper }: Pick<Exchange, "address" | "wrapper">,
+  exchange: Pick<Exchange, "address" | "wrapper">,
 ): PoolInfo[] {
-  const ledger = readLedger(toRuntimeState(state));
-  return [...ledger.pools].map(([id]) => poolInfo(ledger, address, wrapper, id));
+  return poolsWith(L.rawTokenType, readLedger(toRuntimeState(state)), exchange);
 }
 
 /** One pool, by its id. */

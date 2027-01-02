@@ -2,7 +2,7 @@
 // trades as a constant-product pool on its reserves, each made larger by what its range leaves
 // out: XS = x * sqrtHigh + s * Q and YS = y * Q + s * sqrtLow, with Q = RANGE_UNIT and s its
 // shares.
-import { MAX_U64 } from "./contract.ts";
+import { MAX_U64 } from "./constants.ts";
 import { toHex } from "./hex.ts";
 
 export const RANGE_UNIT = 65_536n;

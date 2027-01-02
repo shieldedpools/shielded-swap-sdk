@@ -7,7 +7,7 @@
 // concave, so the best split over a set of pools pays the same at the margin in each, except where
 // a pool's least order or its end holds it back. The split is found in floats, then every leg is
 // quoted exactly, and the legs' amounts always add up to the trade.
-import { MAX_ORDERS, MAX_U64 } from "./contract.ts";
+import { MAX_ORDERS, MAX_U64 } from "./constants.ts";
 import {
   amountOut,
   quoteSwap,

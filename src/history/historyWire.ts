@@ -17,7 +17,7 @@ import {
   type Settlement,
   type Trade,
   type TvlPoint,
-} from "./poolStats.ts";
+} from "./figures.ts";
 
 /** A number of base units, exactly, in decimal. */
 export type Amount = string;

@@ -1,7 +1,7 @@
 // How a config values amounts: in its quote token, and each token it pairs with the quote token at
 // that pair's price, combined from all the pair's pools. Only the fields this needs are named, so
 // an app's own config can be given as it is.
-import type { Valuation } from "./poolStats.ts";
+import type { Valuation } from "./figures.ts";
 
 /** A pair of tokens a config lists, by raw type, in the order it shows them. */
 export interface Pair {

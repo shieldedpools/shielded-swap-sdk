@@ -36,6 +36,7 @@ import {
   SETTLEMENT_HEIGHTS,
   SETTLEMENTS_QUERY,
   whyUnusable,
+  ServedFigures,
 } from "../../src/history/historyClient.ts";
 import { type Candle, dayChange } from "../../src/history/market.ts";
 import {
@@ -456,11 +457,38 @@ describe("the pools' figures, asked of the service", () => {
         points.map((p) => ({ t: p.t, price: { num: p.price.den, den: p.price.num } })),
       );
       assert.deepEqual(figures!.pairPrices(night, btc), []);
+      // The pools of a pair, either way round, as the service listed them, before the page reads any.
+      assert.deepEqual(figures!.pairPools(night, usd), []);
+      assert.deepEqual(figures!.pairPools("00".repeat(32), "00".repeat(32)), ["01".repeat(32)]);
     } finally {
       globalThis.fetch = real;
     }
     // No pool names a pair's price any more.
     assert.ok(!MARKET_QUERY.includes("pricePool"));
     assert.match(FIGURES_QUERY, /pairs\{first second dayPrices\{t price\{num den\}\}\}/);
+  });
+
+  it("list each pair's pools from the figures alone, either way round", () => {
+    const stats = (pool: string, tokenA: string, tokenB: string) => ({
+      ...wireStats(pool, { tokenA: new Uint8Array(32), tokenB: new Uint8Array(32) }, {
+        tvl: 1n,
+        volume: { amount: 2n, complete: true },
+        yield: { kind: "too new", history: 1 },
+      }),
+      tokenA,
+      tokenB,
+    });
+    const figures = new ServedFigures(
+      [
+        stats("01".repeat(32), night, usd),
+        stats("02".repeat(32), usd, night),
+        stats("03".repeat(32), btc, usd),
+      ],
+      [],
+    );
+    assert.deepEqual(figures.pairPools(night, usd), ["01".repeat(32), "02".repeat(32)]);
+    assert.deepEqual(figures.pairPools(usd.toUpperCase(), night), ["01".repeat(32), "02".repeat(32)]);
+    assert.deepEqual(figures.pairPools(usd, btc), ["03".repeat(32)]);
+    assert.deepEqual(figures.pairPools(night, btc), []);
   });
 });

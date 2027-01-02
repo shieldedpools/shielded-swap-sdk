@@ -79,6 +79,7 @@ export {
   type PairView,
   PairWatch,
   sameDayFees,
+  ServedFigures,
   SETTLEMENT_HEIGHTS,
   SETTLEMENTS_QUERY,
   STALE_MS,

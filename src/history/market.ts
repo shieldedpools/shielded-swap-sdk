@@ -6,7 +6,7 @@
 // no trades. Everything is in the pair's order, which may be a pool's own the other way round.
 import type { Price } from "../math.ts";
 
-import { DAY, type PricePoint, type Trade, type TradeHistory } from "./poolStats.ts";
+import { DAY, type PricePoint, type Trade, type TradeHistory } from "./figures.ts";
 
 /** A price as a number, for drawing only: never for amounts. */
 export const priceNumber = (price: Price, decimalsA: number, decimalsB: number) =>

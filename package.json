@@ -1,6 +1,6 @@
 {
   "name": "@shieldedpools/swap-sdk",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "A browser SDK for the shielded exchange: quotes, orders, liquidity and payouts through a connected Midnight wallet.",
   "license": "Apache-2.0",
   "repository": {
@@ -26,6 +26,14 @@
     "./history": {
       "types": "./dist/history/index.d.ts",
       "default": "./dist/history/index.js"
+    },
+    "./light": {
+      "types": "./dist/light.d.ts",
+      "default": "./dist/light.js"
+    },
+    "./read": {
+      "types": "./dist/read.d.ts",
+      "default": "./dist/read.js"
     },
     "./artifacts/*": "./contract/managed/shielded-dex/*",
     "./test/*": "./test/support/*.ts",

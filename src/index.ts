@@ -1,7 +1,13 @@
 // The SDK for apps. A connected wallet owns keys, proving, balancing and submission, so nothing
 // here may need Node, a seed or a filesystem.
 export { parseShieldedAddress } from "./address.ts";
-export { connectorProviders, type Exchange, openExchange, type Providers } from "./connector.ts";
+export {
+  connectorProviders,
+  type Exchange,
+  openExchange,
+  type OpenOptions,
+  type Providers,
+} from "./connector.ts";
 export { LOCKED_SHARES, MAX_ORDERS, MAX_U64 } from "./contract.ts";
 export { fetchZkFiles, type ZkFiles } from "./keys.ts";
 export {

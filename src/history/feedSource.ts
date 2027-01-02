@@ -9,6 +9,9 @@
 // GRACE_MS unless told otherwise, showing the last figures it gave as failing, before it reads the
 // chain itself. It doesn't wait for a service that waiting won't change, such as one of another
 // exchange, nor once it has read the chain itself, as reading on from there is cheap.
+//
+// Reading the chain needs the contract's runtime, which is loaded only once the page falls back to
+// it: a page the service serves never loads it.
 import type { Indexer } from "../indexer.ts";
 import {
   ANSWER_MS,
@@ -19,7 +22,7 @@ import {
   whyUnusable,
 } from "./historyClient.ts";
 import type { PoolStats, Valuation } from "./poolStats.ts";
-import { type FeedOptions, PoolFeed } from "./poolStatsFeed.ts";
+import type { FeedOptions, PoolFeed } from "./poolStatsFeed.ts";
 
 /** How long a service that can't be used is waited for before the page reads the chain itself. */
 export const GRACE_MS = 120_000;
@@ -67,7 +70,7 @@ export class FeedSource {
   private readonly options: SourceOptions;
   private readonly exchange: string;
   private readonly service: HistoryClient | undefined;
-  private feed: PoolFeed | undefined;
+  private feed: Promise<PoolFeed> | undefined;
   // Whether the feed has finished a read: from then on it reads on cheaply, so isn't put off.
   private readChain = false;
   // The last state the service gave, and since when it's been unusable, if it is.
@@ -116,27 +119,41 @@ export class FeedSource {
             }
           : { ...this.served, failing: true };
     }
-    this.feed ??= new PoolFeed({
-      indexer,
-      exchange: this.exchange,
-      valuation: this.options.valuation,
-      ...(this.options.calls === undefined ? {} : { calls: this.options.calls }),
-    });
+    let feed: PoolFeed;
     try {
-      await this.feed.read(signal);
+      feed = await this.loadFeed(indexer);
+      await feed.read(signal);
     } catch (error) {
       if (signal?.aborted) throw error;
       return undefined;
     }
     this.readChain = true;
     return {
-      stats: this.feed.stats,
-      chain: this.feed.stats,
+      stats: feed.stats,
+      chain: feed.stats,
       service: undefined,
-      orderFee: this.feed.orderFee,
+      orderFee: feed.orderFee,
       at: Date.now(),
       failing: false,
     };
+  }
+
+  // The one feed of the chain, loaded at the first read that needs it: reads that overlap share it.
+  // A load that fails is tried again at the next read, as a failed read is.
+  private loadFeed(indexer: Indexer): Promise<PoolFeed> {
+    this.feed ??= import("./poolStatsFeed.ts").then(
+      ({ PoolFeed }) =>
+        new PoolFeed({
+          indexer,
+          exchange: this.exchange,
+          valuation: this.options.valuation,
+          ...(this.options.calls === undefined ? {} : { calls: this.options.calls }),
+        }),
+    ).catch((error: unknown) => {
+      this.feed = undefined;
+      throw error;
+    });
+    return this.feed;
   }
 
   // The service's state, or if there's a service and it couldn't be used, whether waiting won't

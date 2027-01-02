@@ -36,7 +36,7 @@ import {
   type Trade,
   type TvlPoint,
   type Valuation,
-} from "./poolStats.ts";
+} from "./figures.ts";
 
 /** How long since the service last read the chain before its answers are too old to show. */
 export const STALE_MS = 30_000;
@@ -188,9 +188,11 @@ export interface FiguresReader {
 export class ServedFigures implements FiguresReader {
   private readonly pools: Map<string, PoolStatsResult>;
   private readonly pairs: Map<string, { first: string; points: PricePoint[] }>;
+  private readonly tokens: Map<string, string>;
 
   constructor(pools: readonly WireStats[], pairs: readonly WirePair[]) {
     this.pools = new Map(pools.map((p) => [p.pool, readStats(p)]));
+    this.tokens = new Map(pools.map((p) => [p.pool.toLowerCase(), pairKey(p.tokenA, p.tokenB)]));
     this.pairs = new Map(
       pairs.map((w) => {
         const p = readPair(w);
@@ -208,6 +210,16 @@ export class ServedFigures implements FiguresReader {
     if (pair === undefined) return [];
     if (pair.first === first.toLowerCase()) return pair.points;
     return pair.points.map((p) => ({ t: p.t, price: { num: p.price.den, den: p.price.num } }));
+  }
+
+  /**
+   * The pools of the pair of `first` and `second`, either way round, by id in lower case, in the
+   * order the service listed them: so a page can total a pair's figures before it has read the
+   * pools itself.
+   */
+  pairPools(first: string, second: string): string[] {
+    const key = pairKey(first, second);
+    return [...this.tokens].filter(([, k]) => k === key).map(([pool]) => pool);
   }
 }
 

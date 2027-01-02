@@ -7,8 +7,11 @@ import { parseShieldedAddress, type ShieldedKeys } from "./address.ts";
 import { fromHex, toHex } from "./hex.ts";
 import { contractState, type Indexer, query } from "./indexer.ts";
 import { keyMaterial, type ZkFiles } from "./keys.ts";
-import { exchangeModule, readLedger } from "./contract.ts";
+import { readLedger } from "./contract.ts";
 import { toRuntimeState } from "./assemble.ts";
+import { checkRelease, isImmutable, MUTABLE, wrapperOf } from "./exchangeState.ts";
+
+export { isImmutable } from "./exchangeState.ts";
 
 export interface Providers {
   connected: ConnectedAPI;
@@ -60,15 +63,24 @@ export async function ledgerParameters(indexer: Indexer): Promise<L.LedgerParame
   return L.LedgerParameters.deserialize(fromHex(block.ledgerParameters));
 }
 
-/** Whether nobody can ever change a contract: its threshold is above its committee's size. */
-export const isImmutable = (state: L.ContractState) =>
-  state.maintenanceAuthority.threshold > state.maintenanceAuthority.committee.length;
+export interface OpenOptions {
+  /**
+   * The wrapper the exchange is expected to call, if known, so its state is asked for at once,
+   * beside the exchange's. Only a hint: the wrapper used is always the one the exchange's own state
+   * names, and a hint that isn't it is ignored.
+   */
+  wrapper?: string;
+}
 
 /**
  * The exchange at `address`, checked to be this release's exchange and immutable, with the
  * wrapper it calls, also immutable. A mistyped address, or one on another network, fails here.
  */
-export async function openExchange(providers: Providers, address: string): Promise<Exchange> {
+export async function openExchange(
+  providers: Providers,
+  address: string,
+  options: OpenOptions = {},
+): Promise<Exchange> {
   if (!HEX_32.test(address)) throw new Error("A contract address is 64 hex characters");
   const exchange = address.toLowerCase();
   const states = new Map<string, Promise<L.ContractState>>();
@@ -80,15 +92,19 @@ export async function openExchange(providers: Providers, address: string): Promi
     }
     return found;
   };
+  const hint = options.wrapper?.toLowerCase();
+  // Asked beside the exchange's, and left unread if the exchange names another wrapper. Its failure
+  // is only seen if it's the wrapper after all.
+  if (hint !== undefined && HEX_32.test(hint) && hint !== exchange) void state(hint).catch(() => undefined);
   const own = await state(exchange);
   await checkRelease(own);
-  const wrapper = toHex(readLedger(toRuntimeState(own)).wrapper.bytes);
-  if (!isImmutable(own) || !isImmutable(await state(wrapper))) {
-    throw new Error(
-      "The exchange or its wrapper can be changed by someone, so the SDK won't use it",
-    );
-  }
-  const params = await ledgerParameters(providers.indexer);
+  const wrapper = wrapperOf(readLedger(toRuntimeState(own)));
+  if (!isImmutable(own)) throw new Error(MUTABLE);
+  // The parameters don't depend on the wrapper, so they're asked for while its state is read.
+  const parameters = ledgerParameters(providers.indexer);
+  parameters.catch(() => undefined);
+  if (!isImmutable(await state(wrapper))) throw new Error(MUTABLE);
+  const params = await parameters;
   const operations = new Map<string, L.ContractOperation>();
   for (const at of [exchange, wrapper]) {
     const contract = await state(at);
@@ -129,20 +145,4 @@ export async function plainProver(providers: Providers): Promise<L.ProvingProvid
     getVerifierKey: none,
   });
   return { ...proving, lookupKey: async () => undefined };
-}
-
-// The deployed exchange has exactly this build's circuits, by the hashes of their verifier keys.
-async function checkRelease(state: L.ContractState) {
-  const expected = exchangeModule.expectedVk as Record<string, string>;
-  const deployed = state.operations().map(String).sort();
-  if (deployed.join() !== Object.keys(expected).sort().join()) {
-    throw new Error("The contract at this address isn't this release's exchange");
-  }
-  for (const circuit of deployed) {
-    const key = state.operation(circuit)!.verifierKey;
-    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array(key)));
-    if (toHex(digest) !== expected[circuit]) {
-      throw new Error(`The contract's ${circuit} isn't this release's`);
-    }
-  }
 }

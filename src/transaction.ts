@@ -5,15 +5,12 @@ import * as L from "@midnightntwrk/ledger-v9";
 import { fromHex, toHex } from "./hex.ts";
 import { type IndexedTransaction, transactionsById } from "./indexer.ts";
 import type { Providers } from "./connector.ts";
+import { SwapError } from "./swapError.ts";
+
+export { type Outcome, SwapError, type SwapErrorCode } from "./swapError.ts";
 
 /** Where a transaction has got to. `submitted` means the wallet said it sent it. */
 export type Step = "proving" | "balancing" | "submitting" | "submitted";
-
-/**
- * `failed`: it's known not to have happened, so trying again can't spend twice. `unknown`: it was
- * handed over to be sent and nothing says what became of it, so check before trying again.
- */
-export type Outcome = "failed" | "unknown";
 
 export interface CallOptions {
   /** Called at each step, with the transaction's id once it's submitted. Errors are ignored. */
@@ -25,31 +22,6 @@ export interface CallOptions {
   signal?: AbortSignal;
   /** How long to wait for the transaction to land once it's submitted. Five minutes by default. */
   timeoutMs?: number;
-}
-
-/**
- * What a failure was, when trying again can help. `entry changed`: the order's entry that a cancel
- * or a requeue named was settled, queued or refunded before the call landed, so the call didn't
- * happen. Ask again: the next names the entry as it stands then.
- */
-export type SwapErrorCode = "entry changed";
-
-/** Why a call didn't go through. */
-export class SwapError extends Error {
-  override readonly name = "SwapError";
-  readonly outcome: Outcome;
-  /** Set when the failure is one of those SwapErrorCode lists. */
-  readonly code?: SwapErrorCode;
-
-  constructor(
-    message: string,
-    outcome: Outcome,
-    options?: ErrorOptions & { code?: SwapErrorCode },
-  ) {
-    super(message, options);
-    this.outcome = outcome;
-    if (options?.code !== undefined) this.code = options.code;
-  }
 }
 
 /** Refuses before anything reaches the network, so a mistake costs nothing. */
